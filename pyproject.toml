@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yeedu-mcp-server"
-version = "0.1.0"
+version = "2.10.1"
 description = "Yeedu MCP Server — exposes the Yeedu data platform to AI agents via Model Context Protocol"
 readme = "README.md"
 requires-python = ">=3.12"

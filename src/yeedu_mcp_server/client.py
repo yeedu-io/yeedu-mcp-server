@@ -15,9 +15,15 @@ import itertools
 import json as json_module
 import logging
 import urllib.parse
+from importlib.metadata import PackageNotFoundError, version as _package_version
 from typing import Any, Dict, List, Optional
 
 import httpx
+
+try:
+    _VERSION = _package_version("yeedu-mcp-server")
+except PackageNotFoundError:  # running from a source tree that isn't installed
+    _VERSION = "unknown"
 from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_exception
 
 from yeedu_mcp_server.config import (
@@ -59,7 +65,7 @@ class YeeduConnectionPool:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "yeedu-mcp-server/0.1.0",
+                "User-Agent": f"yeedu-mcp-server/{_VERSION}",
             },
             timeout=YEEDU_API_TIMEOUT,
             verify=SSL_VERIFY_YEEDU,

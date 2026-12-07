@@ -1089,7 +1089,7 @@ wheels = [
 
 [[package]]
 name = "yeedu-mcp-server"
-version = "0.1.0"
+version = "2.10.1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

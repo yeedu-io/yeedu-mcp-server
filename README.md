@@ -98,7 +98,7 @@ The server is published on PyPI and runs with [`uvx`](https://docs.astral.sh/uv/
 uvx yeedu-mcp-server
 ```
 
-`uvx` downloads the package into a cached, isolated environment (and a matching Python if needed) on first launch, then reuses that cache. To pick up a new release, run `uvx yeedu-mcp-server@latest` once (or use `@latest` in the config to check on every start); to pin a version, use `yeedu-mcp-server==0.1.0`.
+`uvx` downloads the package into a cached, isolated environment (and a matching Python if needed) on first launch, then reuses that cache. To pick up a new release, run `uvx yeedu-mcp-server@latest` once (or use `@latest` in the config to check on every start); to pin a version, use `yeedu-mcp-server==2.10.1`.
 
 ### Prerequisites
 
