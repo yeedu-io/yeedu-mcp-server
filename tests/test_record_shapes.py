@@ -18,7 +18,7 @@ from yeedu_mcp_server.tools.access import (
     _role_rows,
 )
 from yeedu_mcp_server.tools.metastore import _linked_secret, _link_table
-from yeedu_mcp_server.tools.notebook import _widget_rows
+from yeedu_mcp_server.tools.notebook import _widget_rows, _widget_value_report
 from yeedu_mcp_server.tools.secrets import _csv_cell, _token_table
 from yeedu_mcp_server.tools.git import _scrub_log, _workspace_path
 from yeedu_mcp_server.tools.spark_job import _app_info_rows, _function_path
@@ -571,3 +571,42 @@ def test_function_path_marks_a_segment_it_could_not_resolve():
     path = _function_path({}, 298, None)
     assert path == "/<tenant-id>/298/<job-id>"
     assert "None" not in path
+
+
+# ---------------------------------------------------------------------------
+# A widget value as 2.11.0 returns it. The 2.10.1 response was `{"value": …}`;
+# reading that key now renders N/A on every row, and reading only one of the
+# two new keys reports a value the run may not be using.
+# ---------------------------------------------------------------------------
+def test_widget_value_reads_both_of_the_2_11_keys():
+    out = _widget_value_report("env", 1810365, {
+        "resolved_value": "staging", "widget_value": "staging"})
+    assert "resolved_value,staging" in out
+    assert "stored_value,staging" in out
+    assert "N/A" not in out
+
+
+def test_widget_value_says_when_a_pipeline_overrode_the_notebook():
+    """resolved_value is what the run saw; widget_value is what the notebook
+    stores. When they differ a pipeline parameter won, and reporting only the
+    stored value would describe a run that never happened."""
+    out = _widget_value_report("env", 1810365, {
+        "resolved_value": "prod", "widget_value": "dev"})
+    assert "resolved_value,prod" in out
+    assert "stored_value,dev" in out
+    assert "overrode" in out
+
+
+def test_widget_value_explains_a_null_stored_value():
+    """widget_value is null when a pipeline parameter supplied the value, which
+    is not the same as the widget being unset."""
+    out = _widget_value_report("env", 1810365, {
+        "resolved_value": "prod", "widget_value": None})
+    assert "resolved_value,prod" in out
+    assert "comes from the pipeline" in out
+
+
+def test_widget_value_falls_back_to_the_default_when_both_are_null():
+    out = _widget_value_report("env", 1810365, {
+        "resolved_value": None, "widget_value": None})
+    assert "default" in out

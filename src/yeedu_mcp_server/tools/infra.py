@@ -280,6 +280,12 @@ _RESOURCES: Dict[str, Dict[str, Any]] = {
         "label": "Cluster configuration",
         "tool": "manage_cluster_config",
         "impact": "new cluster instances can no longer be created from this machine shape",
+        # 2.11.0 made cloud_env_id required on GET /cluster/confs: the listing
+        # now resolves machine types live from the cloud provider's own API and
+        # filters the configurations to that environment, so it cannot answer
+        # without knowing which one. action='search' was left unscoped and is
+        # the way to list without naming an environment.
+        "list_requires": "cloud_env_id",
     },
     "mount": {
         "singular": "/api/v1/cluster/mount",
@@ -412,6 +418,17 @@ async def _crud(
             if action == "search":
                 params[name_key] = selector_name
                 endpoint = f"{res['plural']}/search"
+            required = res.get("list_requires")
+            if action == "list" and required and params.get(required) is None:
+                # Caught here rather than at the API, because the 400 from
+                # express-openapi-validator discards every other filter sent
+                # with it and does not mention the search alternative.
+                return (
+                    f"Error: action='list' needs {required} on this platform. "
+                    f"HINT: pass {required} — manage_cloud_env(action='list') "
+                    f"has the ids — or use {tool}(action='search') with a name, "
+                    "which lists across every cloud environment."
+                )
             try:
                 data = await client.get(endpoint, params=params)
             except Exception as exc:
@@ -1288,6 +1305,12 @@ async def manage_cloud_env(
         "them, which is why a response may show a nested machine_volume_conf that was "
         "never sent. Do not pass a volume_conf_id unless this platform is version "
         "2.10.x, where the older contract referenced one. "
+        "action='list' needs cloud_env_id: the listing resolves machine types "
+        "from the cloud provider live and filters to that environment, so it "
+        "is slower than a plain listing and can fail if the environment's "
+        "credentials are broken. action='search' takes a name and is not "
+        "scoped to an environment, which is the way to look across all of "
+        "them. "
         "get/edit/delete need cluster_conf_id or cluster_conf_name. "
         "delete is destructive. " + _CONFIRM_NOTE
     ),
@@ -1323,6 +1346,13 @@ async def manage_cluster_config(
     ),
     cluster_conf_id: Optional[int] = Field(default=None, description="Identifier for get/edit/delete"),
     cluster_conf_name: Optional[str] = Field(default=None, description="Name for get/edit/delete/search"),
+    cloud_env_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Cloud environment to list the configurations of — REQUIRED for "
+            "action='list'. Ids come from manage_cloud_env(action='list')."
+        ),
+    ),
     cloud_provider: Optional[str] = Field(default=None, description="Filter list/search by provider: GCP, AWS, Azure, OnPrem, OCI"),
     compute_type: Optional[str] = Field(
         default=None,
@@ -1376,6 +1406,8 @@ async def manage_cluster_config(
             selector_name=cluster_conf_name,
             body=body,
             filters={
+                "cloud_env_id": (cloud_env_id if _provided(cloud_env_id)
+                                 else None),
                 "cloud_provider": cloud_provider,
                 "compute_type": compute_type,
                 "architecture_type": architecture_type,

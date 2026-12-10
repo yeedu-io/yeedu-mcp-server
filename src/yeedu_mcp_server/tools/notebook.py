@@ -968,6 +968,48 @@ _WIDGET_TYPES = ("text", "dropdown", "multiselect", "combobox")
 _CHOICE_TYPES = ("dropdown", "multiselect", "combobox")
 
 
+def _widget_value_report(widget_name, run_id, data) -> str:
+    """Report the value in force for a run, and say where it came from.
+
+    2.11.0 replaced the `{value}` response with `{resolved_value,
+    widget_value}`. `resolved_value` is what the run actually sees, after a
+    pipeline's parameters have been applied (dagRun conf, then job parameters,
+    then task parameters); `widget_value` is the notebook's own stored value,
+    and is null when a pipeline parameter won. Reading the old `value` key
+    renders N/A on every row, and reading only one of the new keys silently
+    reports a value the run is not using -- so both are reported, labelled.
+    """
+    if not isinstance(data, dict):
+        return _as_json(data)
+
+    resolved = data.get("resolved_value")
+    stored = data.get("widget_value")
+    lines = [f"Widget '{widget_name}' for run {run_id}", "", "field,value"]
+    lines.append(f"resolved_value,{'' if resolved is None else resolved}")
+    lines.append(f"stored_value,{'' if stored is None else stored}")
+
+    if resolved is None and stored is None:
+        lines += [
+            "",
+            "Neither a pipeline parameter nor a stored value is set, so this "
+            "run falls back to the widget's default — read it with "
+            "manage_notebook_widget(action='get').",
+        ]
+    elif stored is None:
+        lines += [
+            "",
+            "The stored value is unset for this run: the resolved value comes "
+            "from the pipeline's parameters, not from the notebook.",
+        ]
+    elif resolved != stored:
+        lines += [
+            "",
+            "A pipeline parameter overrode the notebook's stored value for "
+            "this run. The run used resolved_value.",
+        ]
+    return "\n".join(lines)
+
+
 def _widget_rows(widgets: dict) -> list:
     """Flatten the name-keyed widget map into one row per widget."""
     rows = []
@@ -991,8 +1033,13 @@ def _widget_rows(widgets: dict) -> list:
         "Manages the input widgets (parameters) of a notebook, by notebook_id or "
         "notebook_name. action='list' returns a table of every widget: "
         "widget_name, widget_type, label, default_value, current_value, choices. "
-        "action='get' reads one widget, action='get_value' just its current "
-        "value, action='set_value' sets it. action='create' adds a widget and "
+        "action='get' reads one widget. action='get_value' reads the value in "
+        "force for one run and needs run_id: it reports the resolved value "
+        "together with the notebook's own stored value, because a pipeline can "
+        "override a widget for the run — a dagRun conf beats a job parameter, "
+        "which beats a task parameter, which beats the stored value. When a "
+        "pipeline parameter wins, the stored value is reported as unused. "
+        "action='set_value' sets the stored value. action='create' adds a widget and "
         "needs widget_name, default_value and widget_type (text, dropdown, "
         "multiselect or combobox); the three choice types also need choices, and "
         "a text widget must not have any. action='edit' changes any of those "
@@ -1013,6 +1060,14 @@ async def manage_notebook_widget(
     notebook_id: Optional[int] = Field(default=None, description="Notebook ID"),
     notebook_name: Optional[str] = Field(
         default=None, description="Notebook name (if notebook_id not provided)"),
+    run_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Notebook run whose value to read — REQUIRED for "
+            "action='get_value'. A widget value is resolved per run, not per "
+            "notebook. Ids come from list_notebook_runs."
+        ),
+    ),
     widget_name: Optional[str] = Field(
         default=None,
         description=(
@@ -1070,6 +1125,7 @@ async def manage_notebook_widget(
     label = opt(label)
     choices = opt(choices)
     widget_value = opt(widget_value)
+    run_id = opt(run_id)
 
     if notebook_id is None and not notebook_name:
         return (
@@ -1081,6 +1137,15 @@ async def manage_notebook_widget(
         return (
             f"Error: action='{action}' needs widget_name. Hint: "
             "manage_notebook_widget(action='list') shows the widget names."
+        )
+
+    if action == "get_value" and run_id is None:
+        return (
+            "Error: action='get_value' needs run_id. Hint: a widget value is "
+            "resolved for a particular run, since a pipeline can override it; "
+            "list_notebook_runs has the run ids, and "
+            "manage_notebook_widget(action='get') reads the stored value "
+            "without a run."
         )
 
     if action == "set_value" and widget_value is None:
@@ -1232,8 +1297,9 @@ async def manage_notebook_widget(
             if action == "get_value":
                 data = await client.get(
                     f"{base}/widget/value",
-                    params={**params, "widget_name": widget_name})
-                return _as_json(data)
+                    params={**params, "widget_name": widget_name,
+                            "run_id": run_id})
+                return _widget_value_report(widget_name, run_id, data)
 
             if action == "set_value":
                 data = await client.put(
