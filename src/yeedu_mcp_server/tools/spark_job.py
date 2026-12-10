@@ -1774,3 +1774,136 @@ async def get_function_endpoint(
             "job exists in this workspace with "
             "list_job_configurations(job_type=['Functions'])."
         )
+
+
+# ---------------------------------------------------------------------------
+# Task values (2.11.0)
+#
+# How one pipeline task hands a value to a later one. The write is scoped to
+# the run making it; the read names the task to read *from*, which is why the
+# two actions do not take the same arguments.
+# ---------------------------------------------------------------------------
+
+@mcp.tool(
+    description=(
+        "Reads or writes a task value — the key/value channel a pipeline task "
+        "uses to pass a result to a later task in the same pipeline run. "
+        "action='set' writes key and task_value for the task that owns "
+        "run_id. A task value is stored by the platform in plain text and is "
+        "readable by every later task in the run, so never put a credential "
+        "or secret through it — pass a secret by referencing its id instead. "
+        "action='get' reads a value and needs task_key, the name of the task "
+        "that wrote it, as well as key: a run reads another task's output, so "
+        "omitting task_key cannot be defaulted. map_index selects one "
+        "iteration of a for-each loop and is only meaningful inside one. "
+        "run_id is one job RUN, not a job definition and not a pipeline id."
+    )
+)
+async def manage_task_value(
+    workspace_id: int = Field(description="Workspace ID containing the run"),
+    action: str = Field(description="Operation: get or set"),
+    run_id: int = Field(
+        description=(
+            "Job run ID — one execution, from workspace_job_runs. Not a "
+            "job_id and not a pipeline_id"
+        )
+    ),
+    key: str = Field(description="Task value key"),
+    task_value: Optional[str] = Field(
+        default=None,
+        description=(
+            "Value to store, as a string. Required for action='set'. Stored "
+            "in plain text and visible to later tasks — not for secrets"
+        ),
+    ),
+    task_key: Optional[str] = Field(
+        default=None,
+        description=(
+            "Name of the task whose value to read. Required for action='get'"
+        ),
+    ),
+    map_index: Optional[int] = Field(
+        default=None,
+        description=(
+            "Loop iteration index, for a task inside a for-each loop. Omit "
+            "for an ordinary task"
+        ),
+    ),
+) -> str:
+    """Read or write a pipeline task value."""
+    action = (opt(action) or "").strip().lower()
+    key, task_value = opt(key), opt(task_value)
+    task_key, map_index = opt(task_key), opt(map_index)
+
+    if action not in ("get", "set"):
+        return (
+            f"Error: action {action!r} is not get or set. HINT: use "
+            "action='set' to publish a value from this run, action='get' to "
+            "read one another task published."
+        )
+    if not key:
+        return (
+            "Error: key is required. HINT: a task value is addressed by the "
+            "task that wrote it plus a key."
+        )
+    if action == "set" and task_value is None:
+        return (
+            "Error: action='set' needs task_value. HINT: pass the value to "
+            "publish under this key; it is stored as a string, in plain text, "
+            "so it must not be a credential."
+        )
+    if action == "get" and not task_key:
+        return (
+            "Error: action='get' needs task_key — the name of the task that "
+            "wrote the value. HINT: a run reads a value another task "
+            "published, so there is no default; pipeline task names come from "
+            "get_pipeline."
+        )
+
+    base = f"/api/v1/workspace/{workspace_id}/spark/job/run/{run_id}/task_values"
+    try:
+        async with YeeduClient() as client:
+            if action == "set":
+                # The API field is `value`; the parameter is not, because a
+                # tool parameter called `value` is how a secret reaches a
+                # transcript (tests/test_registry.py enforces this).
+                data = await client.post(
+                    base, json={"key": key, "value": task_value})
+                return (
+                    f"Task value '{key}' published from run {run_id}.\n"
+                    + json.dumps(data, indent=2, default=str)
+                )
+
+            params: Dict[str, Any] = {"taskKey": task_key, "key": key}
+            if map_index is not None:
+                params["map_index"] = map_index
+            data = await client.get(base, params=params)
+
+        # The response wraps the value as {"taskValue": ...}; anything else is
+        # passed through rather than guessed at, since this endpoint has the
+        # weakest error contract of the set and can answer with the
+        # scheduler's own body.
+        if isinstance(data, dict) and "taskValue" in data:
+            held = data["taskValue"]
+            rendered = (
+                json.dumps(held, indent=2, default=str)
+                if isinstance(held, (dict, list)) else str(held)
+            )
+            return f"{task_key}.{key} = {rendered}"
+        return json.dumps(data, indent=2, default=str)
+
+    except Exception as e:
+        if action == "get":
+            return (
+                f"Error reading task value: {e}. HINT: a value exists only "
+                f"after the task that writes it has run — confirm task "
+                f"{task_key!r} completed in this run with get_job_run_details, "
+                "and check task_key matches the pipeline's task name exactly. "
+                "For a task inside a for-each loop the value is per iteration, "
+                "so map_index is required."
+            )
+        return (
+            f"Error publishing task value: {e}. HINT: confirm run_id is a job "
+            "run from workspace_job_runs, not a job_id or a pipeline_id, and "
+            "that the run belongs to this workspace."
+        )

@@ -949,3 +949,269 @@ async def import_workspace(
             "to keep going past individual failures, retry with permissive=True."
         )
 
+
+
+# ---------------------------------------------------------------------------
+# Single-entity import (2.11.0)
+#
+# These complete the round trip the export tools start. The two endpoints do
+# not agree on how to receive a file: the job import takes a JSON document and
+# the notebook import takes the zip's bytes, mirroring the asymmetry in what
+# the matching exports produce.
+# ---------------------------------------------------------------------------
+
+#: The platform caps an import body at 50 MB. Checked here so an oversized
+#: file is named as oversized, rather than failing mid-upload.
+_IMPORT_CAP_BYTES = 50 * 1024 * 1024
+
+
+def _import_params(workspace_id, cluster_id, cluster_name,
+                   overwrite, permissive) -> dict:
+    """Build the query string the two import endpoints share."""
+    params: dict = {
+        "workspace_id": workspace_id,
+        "overwrite": str(bool(overwrite)).lower(),
+        "permissive": str(bool(permissive)).lower(),
+    }
+    if cluster_id is not None:
+        params["cluster_id"] = cluster_id
+    elif cluster_name:
+        params["cluster_name"] = cluster_name
+    return params
+
+
+def _read_export_document(file_path: str):
+    """Read an export file as a parsed JSON document.
+
+    Returns (payload, error); exactly one is not None. An export is either a
+    bare .yeedu JSON document or a zip holding that document beside the
+    notebook files, so both are accepted -- the user should not have to know
+    which one the export tool happened to produce.
+    """
+    import os
+    import zipfile
+
+    if not os.path.isfile(file_path):
+        return None, (
+            f"Error: No file at {file_path}. HINT: the path is read on the "
+            "machine running this MCP server, not on the cluster. Produce one "
+            "with export_job or export_notebook first."
+        )
+    size = os.path.getsize(file_path)
+    if size > _IMPORT_CAP_BYTES:
+        return None, (
+            f"Error: {file_path} is {size / 1048576:.1f} MB and the platform "
+            f"accepts at most {_IMPORT_CAP_BYTES // 1048576} MB. HINT: export "
+            "fewer ids per file and import them one file at a time."
+        )
+
+    try:
+        if zipfile.is_zipfile(file_path):
+            with zipfile.ZipFile(file_path) as archive:
+                members = [n for n in archive.namelist() if n.endswith(".yeedu")]
+                if not members:
+                    return None, (
+                        f"Error: {file_path} is a zip with no .yeedu document "
+                        "inside. HINT: import the file the export tool "
+                        "produced, unmodified."
+                    )
+                raw = archive.read(members[0]).decode("utf-8")
+        else:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        return json.loads(raw), None
+    except json.JSONDecodeError as exc:
+        return None, (
+            f"Error: {file_path} is not a valid export document ({exc}). "
+            "HINT: import the file the export tool produced, unmodified."
+        )
+    except Exception as exc:
+        return None, f"Error reading {file_path}: {exc}."
+
+
+@mcp.tool(
+    description=(
+        "Imports job definitions from an export file produced by export_job "
+        "or export_workspace into a workspace. The file is read from the "
+        "filesystem where this MCP server runs, not from the workspace or the "
+        "cluster. cluster_id or cluster_name attaches every imported job to "
+        "that cluster and takes precedence over whatever cluster the file "
+        "names; if neither resolves to a live cluster the jobs import with no "
+        "cluster attached, which is not an error. overwrite=True replaces an "
+        "existing job of the same name — without it a name clash fails. "
+        "permissive=True imports what it can and reports the rest; the "
+        "default rolls the whole import back on the first failure, so nothing "
+        "is half-applied. Needs MANAGE or EDIT on the workspace."
+    )
+)
+async def import_job(
+    file_path: str = Field(
+        description=(
+            "Local path to the export file, e.g. "
+            "/home/user/exports/etl_jobs.yeedu"
+        )
+    ),
+    workspace_id: int = Field(description="Destination workspace ID"),
+    cluster_id: Optional[int] = Field(
+        default=None,
+        description="Cluster instance ID to attach every imported job to"),
+    cluster_name: Optional[str] = Field(
+        default=None,
+        description="Cluster instance name, if cluster_id is not given"),
+    overwrite: bool = Field(
+        default=False,
+        description="Replace an existing job with the same name"),
+    permissive: bool = Field(
+        default=False,
+        description=(
+            "Import what can be imported instead of rolling back on the "
+            "first error"
+        ),
+    ),
+) -> str:
+    """Import job definitions from an export file."""
+    try:
+        payload, problem = _read_export_document(file_path)
+        if problem:
+            return problem
+
+        # The endpoint takes {jobs: [...]}. An export document may be exactly
+        # that, a bare array, or a single job -- normalised here, because the
+        # wrong nesting is a 400 that names a schema rather than the file.
+        if isinstance(payload, dict) and "jobs" in payload:
+            jobs = payload.get("jobs") or []
+        elif isinstance(payload, list):
+            jobs = payload
+        elif isinstance(payload, dict):
+            jobs = [payload]
+        else:
+            jobs = []
+        if not jobs:
+            return (
+                f"Error: {file_path} contains no job definitions. HINT: "
+                "confirm it came from export_job or export_workspace; a "
+                "notebook export must go through import_notebook."
+            )
+
+        params = _import_params(
+            workspace_id, opt(cluster_id), opt(cluster_name),
+            overwrite, permissive,
+        )
+
+        async with YeeduClient() as client:
+            data = await client.post(
+                f"/api/v1/workspace/{workspace_id}/spark/job/import",
+                params=params, json={"jobs": jobs},
+            )
+
+        return (
+            f"Imported {len(jobs)} job definition(s) into workspace "
+            f"{workspace_id}.\n\n" + json.dumps(data, indent=2, default=str)
+        )
+    except Exception as e:
+        return (
+            f"Error importing jobs: {e}. HINT: a name clash needs "
+            "overwrite=True; to keep going past individual failures retry "
+            "with permissive=True. Confirm the workspace with "
+            "list_workspaces — importing needs MANAGE or EDIT on it."
+        )
+
+
+@mcp.tool(
+    description=(
+        "Imports notebooks from an export archive produced by "
+        "export_notebook or export_workspace into a workspace. The file is "
+        "read from the filesystem where this MCP server runs. Unlike "
+        "import_job this endpoint takes the archive's bytes, so pass the file "
+        "exactly as exported rather than an edited document. cluster_id or "
+        "cluster_name attaches every imported notebook to that cluster and "
+        "takes precedence over the archive's own; an unresolved cluster "
+        "imports the notebooks unattached rather than failing. "
+        "overwrite=True replaces a notebook of the same name. permissive=True "
+        "imports what it can instead of rolling back on the first error. "
+        "Imported notebooks always get max_concurrency 1. Needs MANAGE or "
+        "EDIT on the workspace."
+    )
+)
+async def import_notebook(
+    file_path: str = Field(
+        description=(
+            "Local path to the export archive, e.g. "
+            "/home/user/exports/notebooks.zip"
+        )
+    ),
+    workspace_id: int = Field(description="Destination workspace ID"),
+    cluster_id: Optional[int] = Field(
+        default=None,
+        description="Cluster instance ID to attach every imported notebook to"),
+    cluster_name: Optional[str] = Field(
+        default=None,
+        description="Cluster instance name, if cluster_id is not given"),
+    overwrite: bool = Field(
+        default=False,
+        description="Replace an existing notebook with the same name"),
+    permissive: bool = Field(
+        default=False,
+        description=(
+            "Import what can be imported instead of rolling back on the "
+            "first error"
+        ),
+    ),
+) -> str:
+    """Import notebooks from an export archive."""
+    try:
+        import os
+
+        if not os.path.isfile(file_path):
+            return (
+                f"Error: No file at {file_path}. HINT: the path is read on "
+                "the machine running this MCP server, not on the cluster. "
+                "Produce one with export_notebook first."
+            )
+        size = os.path.getsize(file_path)
+        if size == 0:
+            return (
+                f"Error: {file_path} is empty. HINT: re-run export_notebook; "
+                "a zero-byte file means the export did not complete."
+            )
+        if size > _IMPORT_CAP_BYTES:
+            return (
+                f"Error: {file_path} is {size / 1048576:.1f} MB and the "
+                f"platform accepts at most {_IMPORT_CAP_BYTES // 1048576} MB. "
+                "HINT: export fewer notebook_ids per file and import them one "
+                "file at a time."
+            )
+
+        with open(file_path, "rb") as handle:
+            body = handle.read()
+
+        params = _import_params(
+            workspace_id, opt(cluster_id), opt(cluster_name),
+            overwrite, permissive,
+        )
+
+        async with YeeduClient() as client:
+            data = await client.post(
+                f"/api/v1/workspace/{workspace_id}/notebook/import",
+                params=params,
+                data=body,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    # Counts bytes, not characters: the archive is binary and
+                    # a character count would understate it.
+                    "x-file-size": str(size),
+                },
+            )
+
+        return (
+            f"Imported notebooks from {os.path.basename(file_path)} into "
+            f"workspace {workspace_id}.\n\n"
+            + json.dumps(data, indent=2, default=str)
+        )
+    except Exception as e:
+        return (
+            f"Error importing notebooks: {e}. HINT: a name clash needs "
+            "overwrite=True; to keep going past individual failures retry "
+            "with permissive=True. Pass the archive unmodified — this "
+            "endpoint reads its bytes, so an edited file is rejected."
+        )

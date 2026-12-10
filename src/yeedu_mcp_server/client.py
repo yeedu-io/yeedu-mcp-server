@@ -16,7 +16,7 @@ import json as json_module
 import logging
 import urllib.parse
 from importlib.metadata import PackageNotFoundError, version as _package_version
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import httpx
 
@@ -167,7 +167,7 @@ class YeeduClient:
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-        data: Optional[str] = None,
+        data: Optional[Union[str, bytes]] = None,
     ) -> Any:
         """Make an authenticated HTTP request to the Yeedu API."""
         try:
@@ -344,7 +344,7 @@ class YeeduClient:
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-        data: Optional[str] = None,
+        data: Optional[Union[str, bytes]] = None,
     ) -> Any:
         return await self._request(
             "POST", endpoint, params=params, json=json, headers=headers, data=data
