@@ -1,4 +1,4 @@
-"""Fetching a single job or notebook export, and putting it where it belongs.
+"""Fetching a job or notebook export, and putting it where it belongs.
 
 The export endpoints are declared `application/json` in the spec and are not.
 `exportWorkspaceZip` in the backend branches on whether the payload carries
@@ -15,9 +15,45 @@ them is decided from the content type the server actually sent.
 """
 
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from yeedu_mcp_server.client import YeeduClient
+
+#: The platform's own cap on one export request (2.11.0). Checked here so the
+#: caller is told which call to split, rather than losing the whole request to
+#: a 400 from `express-openapi-validator`.
+ID_CAP = 100
+
+
+def id_param(label: str, ids: Iterable[int]) -> Tuple[Optional[str], Optional[str]]:
+    """Render an export id array as the one spelling the endpoint accepts.
+
+    2.11.0 replaced the single `job_conf_id`/`job_name` selectors with
+    `job_ids` / `notebook_ids` arrays, declared `explode: false`. An HTTP
+    client sending a Python list produces repeated keys (`job_ids=1&job_ids=2`),
+    which is `explode: true` and is rejected -- so the ids are joined here
+    instead. Returns (value, error); exactly one is not None.
+    """
+    seen: List[int] = []
+    for raw in ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None, (
+                f"Error: {label} must be whole numbers, and {raw!r} is not one. "
+                f"HINT: {label} takes definition ids, not names."
+            )
+        if value not in seen:
+            seen.append(value)
+    if not seen:
+        return None, f"Error: {label} is empty, so there is nothing to export."
+    if len(seen) > ID_CAP:
+        return None, (
+            f"Error: {len(seen)} ids were given and the endpoint accepts at most "
+            f"{ID_CAP} per call. HINT: split this into "
+            f"{(len(seen) + ID_CAP - 1) // ID_CAP} calls of {ID_CAP} or fewer."
+        )
+    return ",".join(str(v) for v in seen), None
 
 
 def _filename_from(disposition: str) -> Optional[str]:

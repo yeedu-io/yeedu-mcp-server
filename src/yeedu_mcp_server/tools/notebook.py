@@ -20,7 +20,7 @@ from yeedu_mcp_server.utils.blast_radius import (
     notebook_run_blast_radius,
 )
 from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
-from yeedu_mcp_server.utils.export import deliver, fetch_export
+from yeedu_mcp_server.utils.export import deliver, fetch_export, id_param
 from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
 from yeedu_mcp_server.utils.params import opt
 
@@ -1262,22 +1262,31 @@ async def manage_notebook_widget(
 
 @mcp.tool(
     description=(
-        "Exports one notebook, by notebook_id or notebook_name: its "
-        "configuration plus the .ipynb file itself. The export is a zip archive "
-        "whenever the notebook has a file, so output_path is normally required — "
-        "pass a file or a directory on the machine running this server. Set "
-        "strip_outputs=True to leave the cell outputs out of the exported "
-        ".ipynb. This is the single-notebook counterpart of export_workspace. "
-        "The export carries no secret values — secrets stay referenced by id."
+        "Exports one or more notebooks, selected by notebook_ids (or "
+        "notebook_id for a single one), up to 100 per call: their "
+        "configuration plus the .ipynb files themselves. The export is a zip "
+        "archive whenever a notebook has a file, so output_path is normally "
+        "required — pass a file or a directory on the machine running this "
+        "server. Set strip_outputs=True to leave the cell outputs out of the "
+        "exported .ipynb. This is the selective counterpart of "
+        "export_workspace. Export by notebook NAME is not supported — resolve "
+        "the name with list_notebooks first. The export carries no secret "
+        "values — secrets stay referenced by id."
     ),
     annotations={"readOnlyHint": True},
 )
 async def export_notebook(
     workspace_id: int = Field(description="Workspace ID containing the notebook"),
+    notebook_ids: Optional[List[int]] = Field(
+        default=None,
+        description=(
+            "Notebook IDs to export, up to 100 (the configs, not run_ids). Use "
+            "this for several notebooks in one archive."
+        ),
+    ),
     notebook_id: Optional[int] = Field(
-        default=None, description="Notebook ID to export (the config, not a run_id)"),
-    notebook_name: Optional[str] = Field(
-        default=None, description="Notebook name, if notebook_id is not given"),
+        default=None,
+        description="A single notebook ID, as a shorthand for notebook_ids"),
     strip_outputs: Optional[bool] = Field(
         default=None,
         description="Leave cell outputs out of the exported .ipynb"),
@@ -1290,22 +1299,27 @@ async def export_notebook(
         ),
     ),
 ) -> str:
-    """Export a single notebook and its file."""
+    """Export one or more notebooks and their files."""
+    notebook_ids = opt(notebook_ids)
     notebook_id = opt(notebook_id)
-    notebook_name = opt(notebook_name)
     strip_outputs = opt(strip_outputs)
     output_path = opt(output_path)
-    subject = (f"notebook {notebook_name or notebook_id} from workspace "
-               f"{workspace_id}")
+    wanted = (list(notebook_ids) if notebook_ids
+              else ([notebook_id] if notebook_id is not None else []))
     try:
-        if notebook_id is None and not notebook_name:
+        if not wanted:
             return (
-                "Error: Either notebook_id or notebook_name is required. Hint: "
-                "list_notebooks lists the notebooks in a workspace."
+                "Error: notebook_ids (or notebook_id) is required. Hint: "
+                "list_notebooks lists the notebooks in a workspace, with the "
+                "id to pass here."
             )
-        # The endpoint rejects both selectors together, so send exactly one.
-        params: dict = ({"notebook_id": notebook_id} if notebook_id is not None
-                        else {"notebook_name": notebook_name})
+        selector, problem = id_param("notebook_ids", wanted)
+        if problem:
+            return problem
+        subject = (f"notebook {wanted[0]}" if len(wanted) == 1
+                   else f"{len(wanted)} notebooks") + (
+                       f" from workspace {workspace_id}")
+        params: dict = {"notebook_ids": selector}
         if strip_outputs is not None:
             params["strip_outputs"] = str(bool(strip_outputs)).lower()
 
@@ -1314,7 +1328,8 @@ async def export_notebook(
         return deliver(
             content, filename, is_text, output_path,
             subject=subject,
-            fallback_name=f"{notebook_name or notebook_id}.zip",
+            fallback_name=(f"{wanted[0]}.zip" if len(wanted) == 1
+                           else f"workspace_{workspace_id}_notebooks.zip"),
             inline_hint=(
                 "This notebook had no file to archive, so the export is the "
                 ".yeedu configuration document alone. Pass output_path to save "
@@ -1329,7 +1344,8 @@ async def export_notebook(
         )
     except Exception as e:
         return (
-            f"Error exporting {subject}: {str(e)}. HINT: Confirm the notebook "
-            "exists in this workspace with list_notebooks, and that notebook_id "
-            "is a notebook config id rather than a run_id."
+            f"Error exporting from workspace {workspace_id}: {str(e)}. HINT: "
+            "Confirm every id exists in this workspace with list_notebooks, "
+            "and that each is a notebook config id rather than a run_id. The "
+            "platform names the ids it could not find."
         )

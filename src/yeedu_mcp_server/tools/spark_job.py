@@ -9,7 +9,7 @@ from yeedu_mcp_server.utils.formatting import serialize_table
 from yeedu_mcp_server.mcp_server import mcp
 from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
 from yeedu_mcp_server.utils.params import opt
-from yeedu_mcp_server.utils.export import deliver, fetch_export
+from yeedu_mcp_server.utils.export import deliver, fetch_export, id_param
 from yeedu_mcp_server.utils.blast_radius import (
     TERMINAL_RUN_STATUSES,
     job_run_blast_radius,
@@ -1478,23 +1478,31 @@ async def find_run_by_application_id(
 
 @mcp.tool(
     description=(
-        "Exports one Spark job definition as a portable .yeedu document, by "
-        "job_id or job_name. This is the single-job counterpart of "
-        "export_workspace, for moving or version-controlling one definition "
-        "instead of a whole workspace. The document is returned inline unless "
-        "output_path is given, in which case it is written to that file or "
-        "directory on the machine running this server. SPARK_JOB, "
-        "YEEDU_FUNCTIONS and JAR jobs can be exported; a THRIFT_SQL job cannot. "
-        "The export carries no secret values — secrets stay referenced by id."
+        "Exports one or more Spark job definitions as a portable .yeedu "
+        "document, selected by job_ids (or job_id for a single one). Up to 100 "
+        "per call. This is the selective counterpart of export_workspace, for "
+        "moving or version-controlling specific definitions instead of a whole "
+        "workspace. The document is returned inline unless output_path is "
+        "given, in which case it is written to that file or directory on the "
+        "machine running this server. Custom Code, Functions and JAR jobs can "
+        "be exported; a Thrift SQL job cannot. Export by job NAME is not "
+        "supported — resolve the name with list_job_configurations first. The "
+        "export carries no secret values — secrets stay referenced by id."
     ),
     annotations={"readOnlyHint": True},
 )
 async def export_job(
     workspace_id: int = Field(description="Workspace ID containing the job definition"),
+    job_ids: Optional[List[int]] = Field(
+        default=None,
+        description=(
+            "Job definition IDs to export, up to 100 (not run_ids). Use this "
+            "for several jobs in one document."
+        ),
+    ),
     job_id: Optional[int] = Field(
-        default=None, description="Job definition ID to export (not a run_id)"),
-    job_name: Optional[str] = Field(
-        default=None, description="Job definition name, if job_id is not given"),
+        default=None,
+        description="A single job definition ID, as a shorthand for job_ids"),
     output_path: Optional[str] = Field(
         default=None,
         description=(
@@ -1504,23 +1512,30 @@ async def export_job(
         ),
     ),
 ) -> str:
-    """Export a single Spark job definition."""
-    job_id, job_name = opt(job_id), opt(job_name)
-    subject = f"job {job_name or job_id} from workspace {workspace_id}"
+    """Export one or more Spark job definitions."""
+    job_ids, job_id = opt(job_ids), opt(job_id)
+    wanted = list(job_ids) if job_ids else ([job_id] if job_id is not None else [])
     try:
-        if job_id is None and not job_name:
+        if not wanted:
             return (
-                "Error: Either job_id or job_name is required. Hint: "
-                "list_job_configurations lists the job definitions in a workspace."
+                "Error: job_ids (or job_id) is required. Hint: "
+                "list_job_configurations lists the job definitions in a "
+                "workspace, with the id to pass here."
             )
+        selector, problem = id_param("job_ids", wanted)
+        if problem:
+            return problem
+        subject = (f"job {wanted[0]}" if len(wanted) == 1
+                   else f"{len(wanted)} jobs") + f" from workspace {workspace_id}"
         content, filename, is_text = await fetch_export(
             f"/api/v1/workspace/{workspace_id}/spark/job/export",
-            _job_ident(job_id, job_name),
+            {"job_ids": selector},
         )
         return deliver(
             content, filename, is_text, opt(output_path),
             subject=subject,
-            fallback_name=f"{job_name or job_id}.yeedu",
+            fallback_name=(f"{wanted[0]}.yeedu" if len(wanted) == 1
+                           else f"workspace_{workspace_id}_jobs.yeedu"),
             inline_hint=(
                 "This is the .yeedu export document. Pass output_path to save it "
                 "to a file instead of returning it here."
@@ -1534,10 +1549,11 @@ async def export_job(
         )
     except Exception as e:
         return (
-            f"Error exporting {subject}: {str(e)}. HINT: Confirm the job exists in "
-            "this workspace with list_job_configurations, that job_id is a job "
-            "definition id rather than a run_id, and that the job is not a "
-            "THRIFT_SQL job — those cannot be exported."
+            f"Error exporting from workspace {workspace_id}: {str(e)}. HINT: "
+            "Confirm every id exists in this workspace with "
+            "list_job_configurations, that each is a job definition id rather "
+            "than a run_id, and that none is a Thrift SQL job — those cannot "
+            "be exported. The platform names the ids it could not find."
         )
 
 

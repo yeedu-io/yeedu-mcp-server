@@ -4,7 +4,9 @@ from typing import Any, List, Optional
 from pydantic import Field
 from yeedu_mcp_server.client import YeeduClient
 from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
+from yeedu_mcp_server.utils.export import id_param
 from yeedu_mcp_server.utils.formatting import serialize_table
+from yeedu_mcp_server.utils.params import opt
 from yeedu_mcp_server.mcp_server import mcp
 
 
@@ -573,7 +575,16 @@ async def manage_workspace_file(
 
 
 @mcp.tool(
-    description="Exports all job and notebook configurations from a workspace. If the workspace contains only jobs, the export is a single .yeedu file. If it contains notebooks, the export is a .zip archive containing the .yeedu file and .ipynb notebook files. Saves to output_path if provided, otherwise saves to the current directory using the server-provided filename. NOTE: The file is saved on the filesystem where the MCP server is running (same machine as the client in stdio mode). Returns the saved path and size.",
+    description=(
+        "Exports job and notebook configurations from a workspace. With no "
+        "job_ids or notebook_ids it exports everything in the workspace; pass "
+        "either to export just those (up to 100 each), which is how a subset "
+        "is promoted between environments. If the export contains only jobs it "
+        "is a single .yeedu file; if it contains notebooks it is a .zip archive "
+        "holding the .yeedu file and the .ipynb files. NOTE: the file is saved "
+        "on the filesystem where this server runs, which in stdio mode is the "
+        "client's own machine. Returns the saved path and size."
+    ),
     annotations={"readOnlyHint": True}
 )
 async def export_workspace(
@@ -586,8 +597,22 @@ async def export_workspace(
     ),
     strip_outputs: Optional[bool] = Field(
         default=None, description="Strip notebook outputs from the export"),
+    job_ids: Optional[List[int]] = Field(
+        default=None,
+        description=(
+            "Export only these job definition IDs, up to 100. Omit to export "
+            "every job in the workspace."
+        ),
+    ),
+    notebook_ids: Optional[List[int]] = Field(
+        default=None,
+        description=(
+            "Export only these notebook IDs, up to 100. Omit to export every "
+            "notebook in the workspace."
+        ),
+    ),
 ) -> str:
-    """Export all jobs and notebooks of a workspace as a ZIP package saved to disk."""
+    """Export a workspace, or a named subset of it, to disk."""
     try:
         if workspace_id is None and workspace_name is None:
             return "Error: Either workspace_id or workspace_name is required."
@@ -599,6 +624,17 @@ async def export_workspace(
             params["workspace_name"] = workspace_name
         if strip_outputs is not None:
             params["strip_outputs"] = str(strip_outputs).lower()
+
+        # 2.11.0 added selective export. Both arrays are comma-joined rather
+        # than repeated, and capped, by the same rule the single-entity export
+        # tools use.
+        for label, given in (("job_ids", opt(job_ids)),
+                             ("notebook_ids", opt(notebook_ids))):
+            if given:
+                selector, problem = id_param(label, given)
+                if problem:
+                    return problem
+                params[label] = selector
 
         async with YeeduClient() as client:
             response = await client._client.request(
