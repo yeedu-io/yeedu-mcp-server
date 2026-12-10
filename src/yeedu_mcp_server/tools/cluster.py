@@ -316,6 +316,8 @@ async def get_cluster_details(
                 f"Total YCU: {data.get('total_ycu', 'N/A')}",
                 f"Cleanup Timeout (s): {data.get('clean_up_timeout', 'N/A')}",
                 f"Keep Scratch Disk: {data.get('keep_scratch_disk', 'N/A')}",
+                f"Elastic Disk: {data.get('enable_elastic_disk', 'N/A')}",
+                f"SSH Public Keys: {_ssh_key_summary(data.get('ssh_public_keys'))}",
                 f"Cloud Identity: {data.get('cloud_identity', 'N/A')}",
                 f"Turbo Enabled: {data.get('is_turbo_enabled', 'N/A')}",
                 f"CUDA Enabled: {data.get('is_cuda_enabled', 'N/A')}",
@@ -1283,6 +1285,66 @@ async def cluster_action(
         return f"Error performing cluster {action}: {str(e)}. HINT: Ensure action is one of: start, stop, destroy, disable, enable, stop_all_jobs, and cluster_id/cluster_name is valid."
 
 
+#: 2.11.0 accepts operator-supplied public keys on a cluster, but the schema's
+#: pattern is `^ssh-rsa\s+.+` -- an ed25519 or ecdsa key is rejected with a
+#: pattern error that does not say which key or why, so it is checked here.
+_SSH_KEY_CAP = 10
+
+
+def _ssh_key_summary(keys) -> str:
+    """Name the keys on a cluster without pasting a screenful of base64.
+
+    A public key is not a secret, but ten of them in full make the cluster
+    detail unreadable, and the useful part is which key it is -- the trailing
+    comment, which is conventionally the owner.
+    """
+    if not keys:
+        return "none"
+    if isinstance(keys, str):
+        keys = [keys]
+    named = []
+    for key in keys:
+        parts = str(key).split()
+        named.append(parts[2] if len(parts) > 2 else (parts[0] if parts else "?"))
+    return f"{len(named)} ({', '.join(named)})"
+
+
+def _ssh_keys(values):
+    """Validate the public keys a cluster will be built with.
+
+    Returns (keys, error); exactly one is not None. Keys are de-duplicated
+    because the schema declares uniqueItems and a repeated key fails the whole
+    request.
+    """
+    keys = []
+    for raw in values:
+        key = str(raw).strip()
+        if not key:
+            continue
+        if not key.startswith("ssh-rsa "):
+            return None, (
+                f"Error: {key.split()[0] if key.split() else key!r} is not a "
+                "supported key type. HINT: the platform accepts ssh-rsa public "
+                "keys only, in authorized_keys form "
+                "('ssh-rsa AAAAB3... comment'); ed25519 and ecdsa keys are "
+                "rejected. Pass the public half only, never a private key."
+            )
+        if key not in keys:
+            keys.append(key)
+    if not keys:
+        return None, (
+            "Error: ssh_public_keys was given but holds no keys. HINT: omit it "
+            "to leave cluster SSH access unchanged."
+        )
+    if len(keys) > _SSH_KEY_CAP:
+        return None, (
+            f"Error: {len(keys)} keys were given and a cluster accepts at most "
+            f"{_SSH_KEY_CAP}. HINT: use a bastion or a key shared by the team "
+            "rather than one key per engineer."
+        )
+    return keys, None
+
+
 @mcp.tool(
     description="Use the create_cluster_instructions prompt to guide your inputs before calling this tool to create a cluster. Creates a new cluster instance. Required: name, cloud_env_id, cluster_conf_id, spark_infra_version_id, cluster_type. For CLUSTER type, provide num_of_workers (1-30). Optional: autoscaling (min/max_instances), Spark config, storage (object_storage_manager_id), metastore (metastore_catalog_id), GPU/Turbo flags, bootstrap script, labels, mount_ids. Returns CSV: cluster_id, name, status, cluster_type.",
     annotations={"idempotentHint": True}
@@ -1329,6 +1391,21 @@ async def create_cluster(
         default=None, description="Spark configuration: {conf: [], packages: [], jars: [], archives: [], repositories: [], env_var: [], files: [], py-files: []}"),
     mount_ids: Optional[List[int]] = Field(
         default=None, description="List of mount IDs to attach to the cluster"),
+    ssh_public_keys: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Public keys granting SSH access to the cluster's nodes, up to 10, "
+            "in authorized_keys form. ssh-rsa only. Pass the public half; a "
+            "private key must never be sent to a tool."
+        ),
+    ),
+    enable_elastic_disk: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Attach extra disk on demand when a node runs low, instead of "
+            "sizing disks up front. Off unless set."
+        ),
+    ),
 ) -> str:
     """Create a new cluster instance. Requires cloud_env_id, cluster_conf_id, and spark_infra_version_id."""
     try:
@@ -1371,6 +1448,13 @@ async def create_cluster(
             payload["spark_config"] = spark_config
         if mount_ids:
             payload["mount_ids"] = mount_ids
+        if ssh_public_keys:
+            keys, problem = _ssh_keys(ssh_public_keys)
+            if problem:
+                return problem
+            payload["ssh_public_keys"] = keys
+        if enable_elastic_disk is not None:
+            payload["enable_elastic_disk"] = bool(enable_elastic_disk)
 
         async with YeeduClient() as client:
             data = await client.post("/api/v1/cluster", json=payload)
@@ -1450,6 +1534,17 @@ async def update_cluster(
         default=None, description="New metastore catalog ID (only in DESTROYED/ERROR state)"),
     mount_ids: Optional[List[int]] = Field(
         default=None, description="Updated list of mount IDs (replaces existing mounts, only in DESTROYED/ERROR state)"),
+    ssh_public_keys: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Replacement set of SSH public keys, up to 10, ssh-rsa only "
+            "(replaces the existing set). Pass the public half; a private key "
+            "must never be sent to a tool."
+        ),
+    ),
+    enable_elastic_disk: Optional[bool] = Field(
+        default=None,
+        description="Turn on-demand extra disk on or off for this cluster"),
 ) -> str:
     """Update cluster configuration. Fields editable in any state: name, description, idle_timeout_ms. Most other fields require DESTROYED/ERROR state."""
     try:
@@ -1496,6 +1591,13 @@ async def update_cluster(
             payload["metastore_catalog_id"] = metastore_catalog_id
         if mount_ids is not None:
             payload["mount_ids"] = mount_ids
+        if ssh_public_keys is not None:
+            keys, problem = _ssh_keys(ssh_public_keys)
+            if problem:
+                return problem
+            payload["ssh_public_keys"] = keys
+        if enable_elastic_disk is not None:
+            payload["enable_elastic_disk"] = bool(enable_elastic_disk)
 
         # Pack engine_cluster_spark_config fields
         engine_conf: Dict = {}

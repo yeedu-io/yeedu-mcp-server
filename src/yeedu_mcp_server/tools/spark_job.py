@@ -41,6 +41,13 @@ async def workspace_job_runs(
         default=None,
         description="Filter by run status: SUBMITTED, RUNNING, DONE, ERROR, TERMINATED, STOPPING, STOPPED",
     ),
+    is_background: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Filter by how the run was submitted: True for background/batch "
+            "runs, False for interactive ones. Omit for both."
+        ),
+    ),
     job_type: Optional[List[str]] = Field(
         default=None,
         description="Filter by job types: Custom Code, Notebook, Thrift SQL, Functions, JAR",
@@ -64,6 +71,8 @@ async def workspace_job_runs(
     try:
         params = {}
 
+        if opt(is_background) is not None:
+            params["is_background"] = str(bool(is_background)).lower()
         # Only add list parameters if they have values
         if cluster_ids:
             params["cluster_ids"] = cluster_ids
@@ -262,6 +271,12 @@ async def get_job_configuration(
                 ["Job ID", safe_get(data.get("job_id"))],
                 ["Job Name", safe_get(data.get("job_name"))],
                 ["Max Concurrency", safe_get(data.get("max_concurrency"))],
+                # 2.11.0. Both are projected on this single-job read and on the
+                # export, and deliberately NOT on the listing, so they can only
+                # be seen here.
+                ["Pip Packages", safe_get(data.get("pip_packages"))],
+                ["Object Storage Manager ID",
+                 safe_get(data.get("object_storage_manager_id"))],
                 ["Job Class Name", safe_get(data.get("job_class_name"))],
                 ["Job Command", safe_get(data.get("job_command"))],
                 ["Job Arguments", safe_get(data.get("job_arguments"))],
@@ -581,10 +596,28 @@ async def run_job(
     runtime_arguments: Optional[str] = Field(
         default=None, description="Runtime arguments for the job. example: '<any value/credential>'"),
     runtime_conf: Optional[List[str]] = Field(
-        default=None, description="Runtime Spark configurations. example: ['spark.executor.memory=2g', 'spark.executor.cores=2']")
+        default=None, description="Runtime Spark configurations. example: ['spark.executor.memory=2g', 'spark.executor.cores=2']"),
+    cluster_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Run on this cluster instead of the one on the job definition, "
+            "for this run only. The cluster must be RUNNING."
+        ),
+    ),
+    is_background: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Submit as a background/batch run rather than an interactive one. "
+            "This decides which endpoints can later read the run back: a "
+            "background run supports the notebook download and update "
+            "endpoints, an interactive one does not."
+        ),
+    ),
 ) -> str:
     """Execute a job configuration - cluster must be RUNNING and enabled"""
     try:
+        cluster_id = opt(cluster_id)
+        is_background = opt(is_background)
         json_payload = {
             "job_id": job_id
         }
@@ -592,6 +625,10 @@ async def run_job(
             json_payload["arguments"] = runtime_arguments
         if runtime_conf:
             json_payload["conf"] = runtime_conf
+        if cluster_id is not None:
+            json_payload["cluster_id"] = cluster_id
+        if is_background is not None:
+            json_payload["is_background"] = bool(is_background)
 
         async with YeeduClient() as client:
             data = await client.post(
@@ -690,6 +727,23 @@ async def create_job(
         default=None, description="ID of the cluster to run the job on"),
     max_concurrency: Optional[int] = Field(
         default=None, description="Maximum number of concurrent runs"),
+    pip_packages: Optional[str] = Field(
+        default=None,
+        description=(
+            "Workspace path to a requirements .txt installed for this job "
+            "alone, so a library can be added without rebuilding the cluster. "
+            "PySpark Custom Code jobs only. One bare package name per line — "
+            "a version-pinned spec containing a comma is shredded by the "
+            "platform's own parsing."
+        ),
+    ),
+    object_storage_manager_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Object storage manager this job reads and writes through; ids "
+            "come from list_storage_managers"
+        ),
+    ),
 
     # File configurations
     files: Optional[List[str]] = Field(
@@ -789,6 +843,8 @@ async def create_job(
             "language": job_language_code,
             "cluster_id": cluster_id,
             "max_concurrency": max_concurrency,
+            "pip_packages": pip_packages,
+            "object_storage_manager_id": object_storage_manager_id,
             "files": files,
             "properties_file": properties_file,
             "conf": conf,
@@ -1022,6 +1078,23 @@ async def edit_job(
         default=None, description="Name of the cluster (alternative to cluster_id)"),
     max_concurrency: Optional[int] = Field(
         default=None, description="Maximum number of concurrent runs"),
+    pip_packages: Optional[str] = Field(
+        default=None,
+        description=(
+            "Workspace path to a requirements .txt installed for this job "
+            "alone, so a library can be added without rebuilding the cluster. "
+            "PySpark Custom Code jobs only. One bare package name per line — "
+            "a version-pinned spec containing a comma is shredded by the "
+            "platform's own parsing."
+        ),
+    ),
+    object_storage_manager_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Object storage manager this job reads and writes through; ids "
+            "come from list_storage_managers"
+        ),
+    ),
 
     # File configurations
     files: Optional[List[str]] = Field(
@@ -1113,6 +1186,8 @@ async def edit_job(
             "cluster_id": cluster_id,
             "cluster_name": cluster_name,
             "max_concurrency": max_concurrency,
+            "pip_packages": pip_packages,
+            "object_storage_manager_id": object_storage_manager_id,
             "files": files,
             "properties_file": properties_file,
             "conf": conf,
