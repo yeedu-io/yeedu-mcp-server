@@ -36,6 +36,7 @@ from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
 from yeedu_mcp_server.utils.formatting import serialize_table
 from yeedu_mcp_server.utils.listing import is_empty_listing
 from yeedu_mcp_server.utils.params import opt
+from yeedu_mcp_server.utils.redact import scrub_log_secrets
 
 # ---------------------------------------------------------------------------
 # Shape facts
@@ -1416,7 +1417,7 @@ async def get_pipeline_task_logs(
         branch = data.get("branch_result")
         if branch:
             out += "\n\nBranch decision:\n" + _as_json(branch)
-        return out
+        return scrub_log_secrets(out)
 
     except Exception as e:
         return (

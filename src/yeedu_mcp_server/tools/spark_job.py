@@ -9,6 +9,7 @@ from yeedu_mcp_server.utils.formatting import serialize_table
 from yeedu_mcp_server.mcp_server import mcp
 from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
 from yeedu_mcp_server.utils.params import opt
+from yeedu_mcp_server.utils.redact import scrub_log_secrets
 from yeedu_mcp_server.utils.export import deliver, fetch_export, id_param
 from yeedu_mcp_server.utils.blast_radius import (
     TERMINAL_RUN_STATUSES,
@@ -366,16 +367,16 @@ async def get_job_run_logs(
                 return f"No {log_type} logs available for run {run_id}."
 
             if isinstance(data, str):
-                return data
+                return scrub_log_secrets(data)
 
             if isinstance(data, dict):
                 for key in ("last_n_lines", "output", "logs", "log"):
                     value = data.get(key)
                     if isinstance(value, str):
-                        return value
-                return json.dumps(data)
+                        return scrub_log_secrets(value)
+                return scrub_log_secrets(json.dumps(data))
 
-            return str(data)
+            return scrub_log_secrets(str(data))
 
     except Exception as e:
         return f"Error getting job logs: {str(e)}. HINT: Verify that log_type is STDOUT or STDERR and the run has started/finished."

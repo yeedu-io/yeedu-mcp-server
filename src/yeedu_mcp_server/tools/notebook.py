@@ -23,6 +23,7 @@ from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
 from yeedu_mcp_server.utils.export import deliver, fetch_export, id_param
 from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
 from yeedu_mcp_server.utils.params import opt
+from yeedu_mcp_server.utils.redact import scrub_log_secrets
 
 
 def _ident(notebook_id: Optional[int], notebook_name: Optional[str]) -> dict:
@@ -447,8 +448,8 @@ async def get_notebook_run_logs(
         if isinstance(data, dict):
             for key in ("last_n_lines", "output", "logs", "log"):
                 if isinstance(data.get(key), str):
-                    return data[key]
-        return _as_json(data)
+                    return scrub_log_secrets(data[key])
+        return scrub_log_secrets(_as_json(data))
     except Exception as e:
         return f"Error getting notebook logs: {str(e)}. HINT: Verify that log_type is STDOUT or STDERR and the run has started."
 
