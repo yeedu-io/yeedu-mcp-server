@@ -69,6 +69,9 @@ async def list_workspaces(
                     workspace.get("name", "N/A"),
                     workspace.get("job_count", 0),
                     workspace.get("notebook_count", 0),
+                    # 2.11.0. Projected on both workspace listings, and only
+                    # there -- the per-workspace reads do not carry it.
+                    workspace.get("pipeline_count", 0),
                     workspace.get("created_by", {}).get("username", "N/A"),
                     workspace.get("modified_by", {}).get("username", "N/A"),
                 ]
@@ -83,6 +86,7 @@ async def list_workspaces(
                     "workspace_name",
                     "total_jobs",
                     "total_notebooks",
+                    "total_pipelines",
                     "created_by_username",
                     "modified_by_username",
                 ],
@@ -738,7 +742,8 @@ async def _describe_workspace(
         f"Workspace: {match.get('name', 'N/A')} "
         f"(id {match.get('workspace_id', 'N/A')}) — "
         f"{match.get('job_count', '?')} jobs, "
-        f"{match.get('notebook_count', '?')} notebooks"
+        f"{match.get('notebook_count', '?')} notebooks, "
+        f"{match.get('pipeline_count', '?')} pipelines"
     )
 
 

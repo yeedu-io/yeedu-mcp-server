@@ -1723,6 +1723,26 @@ async def get_function_endpoint(
 
         path = _function_path(record, workspace_id, job_id)
 
+        # Functions support is a property of the cluster's Spark image, not of
+        # the job. The Spark 4.1.x images added in 2.11.0 carry
+        # yeedu_functions_support = false, so a perfectly valid Functions job
+        # on one of them has an endpoint that never serves. Only an explicit
+        # false blocks: the key being absent means this read did not include
+        # it, which is not the same as unsupported.
+        infra = record.get("spark_infra_version") or {}
+        if infra.get("yeedu_functions_support") is False:
+            return (
+                f"Error: '{name}' is a Functions job, but its cluster runs "
+                f"Spark infra version "
+                f"{infra.get('spark_version') or infra.get('spark_infra_version_id', 'unknown')}"
+                ", which has no Yeedu Functions support — the endpoint would "
+                "never answer. HINT: attach the job to a cluster whose Spark "
+                "infra reports yeedu_functions_support=true "
+                "(get_cluster_details shows it per cluster, and "
+                "list_compute_lookups(kind='spark_infra_versions') lists the "
+                "versions), then call this again."
+            )
+
         lines = [
             f"Yeedu Functions endpoint for '{name}'",
             "",
