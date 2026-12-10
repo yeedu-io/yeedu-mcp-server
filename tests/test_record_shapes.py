@@ -18,7 +18,12 @@ from yeedu_mcp_server.tools.access import (
     _role_rows,
 )
 from yeedu_mcp_server.tools.metastore import _linked_secret, _link_table
-from yeedu_mcp_server.tools.cluster import _boot_disk_line, _ssh_key_summary
+from yeedu_mcp_server.tools.cluster import (
+    _boot_disk_line,
+    _metric_rows,
+    _metric_table,
+    _ssh_key_summary,
+)
 from yeedu_mcp_server.tools.notebook import _widget_rows, _widget_value_report
 from yeedu_mcp_server.tools.secrets import _csv_cell, _token_table
 from yeedu_mcp_server.tools.git import _scrub_log, _workspace_path
@@ -667,3 +672,56 @@ def test_ssh_keys_are_summarised_by_owner_not_dumped():
 def test_no_ssh_keys_reads_as_none():
     assert _ssh_key_summary(None) == "none"
     assert _ssh_key_summary([]) == "none"
+
+
+# ---------------------------------------------------------------------------
+# A node metrics row as openapi.yaml's own example shows it: raw Flux output,
+# not the {timestamp, value} pairs the same file declares. The row carries the
+# node's internal hostname, which SYSTEM_PROMPT forbids returning.
+# ---------------------------------------------------------------------------
+_FLUX_ROW = {
+    "result": "_result",
+    "table": 0,
+    "_start": "2026-11-25T09:15:00Z",
+    "_stop": "2026-12-04T23:59:59Z",
+    "_time": "2026-11-26T09:15:00Z",
+    "_measurement": "cpu",
+    "cpu": "cpu-total",
+    "host": "yeedu-orchestration-engine",
+    "usage_idle": 97.5,
+    "usage_iowait": 0.077,
+}
+
+
+def test_metrics_never_return_the_node_hostname():
+    """The metrics store passes the node's own hostname through. Returning it
+    would leak infrastructure detail SYSTEM_PROMPT forbids, and it is not part
+    of the series that was asked for."""
+    out = _metric_table([_FLUX_ROW])
+    assert "yeedu-orchestration-engine" not in out
+    assert "host" not in out.split("\n")[0].split("|")
+    assert "usage_idle" in out
+    assert "97.5" in out
+
+
+def test_metrics_lead_with_the_timestamp():
+    out = _metric_table([_FLUX_ROW])
+    assert out.split("\n")[0].split("|")[0] == "_time"
+
+
+def test_metrics_read_both_declared_and_actual_shapes():
+    """openapi.yaml declares {metric_type, data:[...]} and exemplifies bare
+    Flux rows. Reading only one renders an empty graph for the other, which
+    looks like a node with no data rather than a mapping bug."""
+    declared = _metric_rows({
+        "metric_type": "CPU",
+        "data": [{"timestamp": "2026-12-04T00:00:00Z", "value": 12.5}],
+    })
+    assert declared == [{"timestamp": "2026-12-04T00:00:00Z", "value": 12.5}]
+    assert _metric_rows([_FLUX_ROW]) == [_FLUX_ROW]
+
+
+def test_metrics_with_nothing_but_noise_render_as_empty():
+    """A row stripped down to nothing is no data, not a one-column table."""
+    assert _metric_table([{"host": "node-1", "result": "_result"}]) == ""
+    assert _metric_table([]) == ""

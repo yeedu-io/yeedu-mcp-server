@@ -12,6 +12,7 @@ from yeedu_mcp_server.utils.blast_radius import (
     cluster_impact,
 )
 from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
+from yeedu_mcp_server.utils.params import opt
 from yeedu_mcp_server.utils.listing import (
     is_empty_listing,
     no_rows,
@@ -1707,4 +1708,287 @@ async def calculate_spark_driver_memory(
             "lower max_parallel_spark_job_execution_per_instance or pick a "
             "machine with more memory (list_compute_lookups(kind='machine_types') "
             "has the shapes)."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Node metrics
+#
+# 2.11.0 reworked this endpoint: it is now POST rather than GET, the selector
+# is spelled `metric_type` rather than `resource`, the enum was replaced
+# wholesale, and `maxDataPoints` is a required body field -- the backend uses
+# it to compute the query's time window, so omitting it is not a smaller graph
+# but a rejected request.
+# ---------------------------------------------------------------------------
+
+#: The metric types the query parameter's enum accepts. A value outside it
+#: fails the whole request.
+_NODE_METRICS = (
+    "CPU", "LOAD_AVERAGES", "PROCESSES", "MEMORY", "PER_CPU_USAGE",
+    "NETWORK_USAGE", "NETWORK_PACKETS", "NETWORK_DROPS", "NETWORK_ERRORS",
+    "DISK_USAGE", "DISK_INODES",
+)
+
+#: Metrics that cannot be graphed for a whole node, only for one component of
+#: it, and the body field naming that component. The valid values come from
+#: the filters endpoint, which is why get_node_metric_filters exists: these
+#: are discovered per node, not fixed.
+_NODE_METRIC_SELECTOR = {
+    "PER_CPU_USAGE": ("logical_cpu", "cpus"),
+    "NETWORK_USAGE": ("network_interface", "netifs"),
+    "NETWORK_PACKETS": ("network_interface", "netifs"),
+    "NETWORK_DROPS": ("network_interface", "netifs"),
+    "NETWORK_ERRORS": ("network_interface", "netifs"),
+    "DISK_USAGE": ("mountpoint", "mountpoints"),
+    "DISK_INODES": ("mountpoint", "mountpoints"),
+}
+
+#: Keys to drop from a metric row before returning it. The response is passed
+#: through from the metrics store, so a row carries the node's internal
+#: hostname and the measurement's own bookkeeping. SYSTEM_PROMPT forbids
+#: revealing host names and infrastructure detail, and none of it is part of
+#: the time series the caller asked for.
+_METRIC_NOISE = frozenset({
+    "host", "hostname", "server", "result", "table",
+    "_start", "_stop", "_measurement", "_field",
+})
+
+
+def _metric_rows(data) -> List[dict]:
+    """Normalise a metrics response into rows, whatever shape it arrives in.
+
+    openapi.yaml declares `{metric_type, data: [{timestamp, value}]}` but its
+    own example is raw Flux output -- `_time` plus one column per measured
+    field. Both are handled rather than guessing which the deployment serves,
+    since reading the wrong one renders an empty graph and looks like a node
+    with no data.
+    """
+    if isinstance(data, dict):
+        inner = data.get("data")
+        if isinstance(inner, list):
+            data = inner
+        else:
+            data = [data]
+    if not isinstance(data, list):
+        return []
+    return [row for row in data if isinstance(row, dict)]
+
+
+def _metric_table(rows: List[dict]) -> str:
+    """Render metric rows as a table, with the node's identity stripped out."""
+    cleaned = []
+    for row in rows:
+        kept = {k: v for k, v in row.items() if k not in _METRIC_NOISE}
+        if kept:
+            cleaned.append(kept)
+    if not cleaned:
+        return ""
+    columns: List[str] = []
+    for row in cleaned:
+        for key in row:
+            if key not in columns:
+                columns.append(key)
+    # Put the timestamp first whichever way it is spelled.
+    for stamp in ("_time", "timestamp", "time"):
+        if stamp in columns:
+            columns.insert(0, columns.pop(columns.index(stamp)))
+            break
+    return serialize_table(
+        [[row.get(c, "") for c in columns] for row in cleaned],
+        columns,
+    )
+
+
+@mcp.tool(
+    description=(
+        "Lists the components of one cluster node that metrics can be graphed "
+        "for: its logical CPUs, disk mount points, disks and network "
+        "interfaces. Call this before get_node_metrics for PER_CPU_USAGE, any "
+        "NETWORK_* metric or either DISK_* metric — those are graphed per "
+        "component, and the valid values differ by node and by machine shape, "
+        "so they cannot be guessed. Needs cluster_id and node_number (node "
+        "numbers come from get_cluster_node_events). Returns a table: filter, "
+        "values."
+    ),
+    annotations={"readOnlyHint": True},
+)
+async def get_node_metric_filters(
+    cluster_id: int = Field(description="Cluster instance ID"),
+    node_number: int = Field(
+        description="Node number within the cluster, not a node id"),
+) -> str:
+    """List the per-node values the metric selectors accept."""
+    try:
+        async with YeeduClient() as client:
+            data = await client.get(
+                f"/api/v1/cluster/{cluster_id}/node/{node_number}"
+                "/graph/filters"
+            )
+
+        if not isinstance(data, dict) or not data:
+            return (
+                f"No metric filters reported for node {node_number} of "
+                f"cluster {cluster_id}. HINT: metrics are collected only while "
+                "a node is running — check the node is up with "
+                "get_cluster_details before graphing it."
+            )
+
+        rows = []
+        for label in ("cpus", "mountpoints", "disks", "netifs", "servers"):
+            values = data.get(label)
+            if values:
+                rows.append([label, ", ".join(str(v) for v in values)])
+        if not rows:
+            return (
+                f"Node {node_number} of cluster {cluster_id} reports no "
+                "graphable components yet. HINT: a node that has just started "
+                "has not been scraped — retry shortly."
+            )
+        return serialize_table(rows, ["filter", "values"])
+    except Exception as e:
+        if is_empty_listing(e):
+            return (
+                f"No metric filters found for node {node_number} of cluster "
+                f"{cluster_id}."
+            )
+        return (
+            f"Error getting node metric filters: {e}. HINT: Confirm the "
+            "cluster_id with list_clusters and the node_number with "
+            "get_cluster_node_events — node_number counts from 0 within the "
+            "cluster and is not a node id."
+        )
+
+
+@mcp.tool(
+    description=(
+        "Graphs a time series for one node of a cluster: CPU, LOAD_AVERAGES, "
+        "PROCESSES, MEMORY, PER_CPU_USAGE, NETWORK_USAGE, NETWORK_PACKETS, "
+        "NETWORK_DROPS, NETWORK_ERRORS, DISK_USAGE or DISK_INODES. "
+        "PER_CPU_USAGE needs logical_cpu, every NETWORK_* metric needs "
+        "network_interface, and both DISK_* metrics need mountpoint — call "
+        "get_node_metric_filters for the values this node actually has. "
+        "max_data_points is required: the platform derives the query window "
+        "from it, so it is not merely a resolution hint. Omitting from_date "
+        "and to_date graphs the last 5 minutes. Returns a table of the series."
+    ),
+    annotations={"readOnlyHint": True},
+)
+async def get_node_metrics(
+    cluster_id: int = Field(description="Cluster instance ID"),
+    node_number: int = Field(
+        description="Node number within the cluster, not a node id"),
+    metric_type: str = Field(
+        description=(
+            "One of CPU, LOAD_AVERAGES, PROCESSES, MEMORY, PER_CPU_USAGE, "
+            "NETWORK_USAGE, NETWORK_PACKETS, NETWORK_DROPS, NETWORK_ERRORS, "
+            "DISK_USAGE, DISK_INODES"
+        )
+    ),
+    max_data_points: int = Field(
+        default=100, ge=1, le=10000,
+        description=(
+            "Number of points to return. Required by the platform, which also "
+            "uses it to compute the query window"
+        ),
+    ),
+    from_date: Optional[str] = Field(
+        default=None,
+        description="Range start, ISO-8601. Defaults to 5 minutes ago"),
+    to_date: Optional[str] = Field(
+        default=None, description="Range end, ISO-8601. Defaults to now"),
+    logical_cpu: Optional[str] = Field(
+        default=None,
+        description="Logical CPU, e.g. cpu0. Required for PER_CPU_USAGE"),
+    network_interface: Optional[str] = Field(
+        default=None,
+        description=(
+            "Network interface, e.g. eth0. Required for every NETWORK_* metric"
+        ),
+    ),
+    mountpoint: Optional[str] = Field(
+        default=None,
+        description=(
+            "Disk mount point, e.g. / or /mnt/scratch1. Required for "
+            "DISK_USAGE and DISK_INODES"
+        ),
+    ),
+) -> str:
+    """Fetch one node-level metric series."""
+    try:
+        metric_type = opt(metric_type)
+        values = {
+            "logical_cpu": opt(logical_cpu),
+            "network_interface": opt(network_interface),
+            "mountpoint": opt(mountpoint),
+        }
+
+        if not metric_type:
+            return (
+                "Error: metric_type is required. HINT: one of "
+                f"{', '.join(_NODE_METRICS)}."
+            )
+        metric = str(metric_type).strip().upper()
+        if metric not in _NODE_METRICS:
+            return (
+                f"Error: metric_type {metric_type!r} is not one of "
+                f"{', '.join(_NODE_METRICS)}. HINT: the platform validates "
+                "this against a fixed list and rejects the whole request "
+                "otherwise. This enum was replaced in 2.11.0, so a name from "
+                "an older version will not work."
+            )
+
+        needed = _NODE_METRIC_SELECTOR.get(metric)
+        if needed:
+            field, filter_name = needed
+            if not values[field]:
+                return (
+                    f"Error: {metric} is measured per component, so it needs "
+                    f"{field}. HINT: call "
+                    f"get_node_metric_filters(cluster_id={cluster_id}, "
+                    f"node_number={node_number}) and pass one of the "
+                    f"'{filter_name}' values."
+                )
+
+        body = {"maxDataPoints": max_data_points}
+        for key, value in (("from_date", opt(from_date)),
+                           ("to_date", opt(to_date))):
+            if value:
+                body[key] = value
+        if needed:
+            body[needed[0]] = values[needed[0]]
+
+        async with YeeduClient() as client:
+            data = await client.post(
+                f"/api/v1/cluster/{cluster_id}/node/{node_number}/graph",
+                params={"metric_type": metric},
+                json=body,
+            )
+
+        rows = _metric_rows(data)
+        table = _metric_table(rows)
+        if not table:
+            window = (
+                f"{body.get('from_date')} to {body.get('to_date')}"
+                if body.get("from_date") or body.get("to_date")
+                else "the last 5 minutes"
+            )
+            return (
+                f"No {metric} data for node {node_number} of cluster "
+                f"{cluster_id} over {window}. HINT: metrics exist only for the "
+                "period a node was running — widen the range with from_date "
+                "and to_date, or confirm the node was up then with "
+                "get_cluster_node_events."
+            )
+        return f"{metric} for node {node_number} of cluster {cluster_id}\n\n{table}"
+    except Exception as e:
+        if is_empty_listing(e):
+            return (
+                f"No {metric_type} data for node {node_number} of cluster "
+                f"{cluster_id}."
+            )
+        return (
+            f"Error getting node metrics: {e}. HINT: max_data_points is "
+            "required by the platform; for a per-component metric confirm the "
+            "selector with get_node_metric_filters, and confirm node_number "
+            "with get_cluster_node_events."
         )
