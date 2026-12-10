@@ -22,6 +22,7 @@ from yeedu_mcp_server.tools.cluster import (
     _boot_disk_line,
     _metric_rows,
     _metric_table,
+    _safe_labels,
     _ssh_key_summary,
 )
 from yeedu_mcp_server.tools.notebook import _widget_rows, _widget_value_report
@@ -725,3 +726,47 @@ def test_metrics_with_nothing_but_noise_render_as_empty():
     """A row stripped down to nothing is no data, not a one-column table."""
     assert _metric_table([{"host": "node-1", "result": "_result"}]) == ""
     assert _metric_table([]) == ""
+
+
+# --- infrastructure detail must not reach the model ------------------------
+#
+# A live 2.11 read of get_cluster_details returned the cloud environment's
+# Proxmox endpoint as an internal URL with its port, and the cluster's label
+# map carried the deployment host's own name. SYSTEM_PROMPT forbids revealing
+# host names, ports, internal URLs and infrastructure detail, so the report
+# states whether an endpoint is configured and keeps only user-set labels.
+# These assert on the real label map that read returned.
+
+_LIVE_LABELS = {
+    "resource": "yeedu",
+    "vm": "yeedu_node",
+    "tenant_id": "0df00643-c793-437b-9168-4269b31386ca",
+    "yeedu_env": "dev-onprem-009-yeedu-io",
+    "created_by": "ysu0000",
+}
+
+
+def test_labels_drop_the_deployment_host():
+    """yeedu_env carries the platform's hostname almost verbatim."""
+    out = _safe_labels(_LIVE_LABELS)
+    assert "yeedu_env" not in out
+    assert "dev-onprem-009-yeedu-io" not in str(out)
+
+
+def test_labels_keep_what_the_user_set():
+    """Dropping the whole map would lose the reason the field is shown."""
+    out = _safe_labels(_LIVE_LABELS)
+    assert out["resource"] == "yeedu"
+    assert out["vm"] == "yeedu_node"
+    assert out["created_by"] == "ysu0000"
+
+
+def test_labels_match_infra_keys_regardless_of_case_or_padding():
+    assert _safe_labels({"  YEEDU_ENV  ": "x", "team": "data"}) == {"team": "data"}
+
+
+def test_labels_survive_a_non_mapping():
+    """The platform returns null for a cluster with no labels."""
+    assert _safe_labels(None) == {}
+    assert _safe_labels("not a dict") == {}
+    assert _safe_labels([]) == {}

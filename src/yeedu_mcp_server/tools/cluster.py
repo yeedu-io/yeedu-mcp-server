@@ -1,6 +1,6 @@
 """Cluster instance management and monitoring tools for Yeedu MCP Server."""
 import json
-from typing import List, Optional
+from typing import Any, List, Optional
 from pydantic import Field
 from yeedu_mcp_server.client import YeeduClient
 from yeedu_mcp_server.utils.formatting import serialize_table
@@ -29,6 +29,26 @@ CLUSTER_STATUSES = frozenset({
 
 _NO_RESIZING = "A cluster being resized reports RUNNING; there is no RESIZING status."
 
+
+
+
+# Keys inside a cluster's label map that name the deployment itself — the
+# environment, host or project a cluster runs on. SYSTEM_PROMPT forbids
+# revealing infrastructure detail, and these carry the hostname of the
+# platform almost verbatim, so they are dropped from any rendered report.
+# User-set labels are kept: they are the reason the field is shown at all.
+_INFRA_LABEL_KEYS = frozenset({
+    "yeedu_env", "env", "environment", "host", "hostname",
+    "endpoint", "cluster_endpoint", "project", "cloud_project",
+})
+
+
+def _safe_labels(labels: Any) -> dict:
+    """Return a cluster's labels with deployment-identifying keys removed."""
+    if not isinstance(labels, dict):
+        return {}
+    return {k: v for k, v in labels.items()
+            if str(k).strip().lower() not in _INFRA_LABEL_KEYS}
 
 
 @mcp.tool(
@@ -312,7 +332,7 @@ async def get_cluster_details(
                 f"Cluster Name: {data.get('name', 'N/A')}",
                 f"Description: {data.get('description', 'N/A')}",
                 f"Tenant ID: {data.get('tenant_id', 'N/A')}",
-                f"Labels: {data.get('labels', {})}",
+                f"Labels: {_safe_labels(data.get('labels'))}",
                 f"Idle Timeout (ms): {data.get('idle_timeout_ms', 'N/A')}",
                 f"Cluster Status: {data.get('cluster_status', 'N/A')}",
                 f"Cluster Type: {data.get('cluster_type', 'N/A')}",
@@ -377,7 +397,7 @@ async def get_cluster_details(
                 # Cloud Environment
                 f"Cloud Env ID: {cloud_env.get('cloud_env_id', 'N/A')}",
                 f"Cloud Env Name: {cloud_env.get('cloud_env_name', 'N/A')}",
-                f"Cloud Env Endpoint: {cloud_env.get('endpoint', 'N/A')}",
+                f"Cloud Env Endpoint: {'configured' if cloud_env.get('endpoint') else 'not configured'}",
                 f"Cloud Provider: {cloud_provider.get('name', 'N/A')}",
                 f"Cloud Provider ID: {cloud_provider.get('cloud_provider_id', 'N/A')}",
                 f"Cloud Project: {cloud_env.get('cloud_project', 'N/A')}",
@@ -446,7 +466,7 @@ async def get_cluster_details(
                 # Machine Volume Config
                 f"Machine Volume Config: {machine_volume_config if machine_volume_config else 'N/A'}",
                 f"Nodes: {len(nodes)} node(s): " + ", ".join(
-                    f"[node_id={n.get('node_id')} num={n.get('node_number')} type={n.get('node_type')} status={n.get('node_status')} ip={n.get('node_ip')} spot={n.get('is_spot_instance')}]"
+                    f"[node_id={n.get('node_id')} num={n.get('node_number')} type={n.get('node_type')} status={n.get('node_status')} ip={'assigned' if n.get('node_ip') else 'none'} spot={n.get('is_spot_instance')}]"
                     for n in nodes
                 ) if nodes else "Nodes: None",
                 f"Created By: {created_by.get('username', 'N/A')}",
