@@ -25,6 +25,7 @@ Three things about that backing make the tools here shaped the way they are:
   reads as "every pipeline is unscheduled" unless it is called out.
 """
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import Field
@@ -94,6 +95,17 @@ _SCHEDULER_INTERNALS = frozenset({
 # for, so the run report names only the tasks that did not succeed, capped.
 _RUN_TASK_CAP = 15
 
+# Values a caller may use to clear a schedule. "null" is listed for callers
+# that reach the tool directly, but an MCP client parses it to a JSON null
+# first, so it cannot be relied on over the wire.
+_CLEAR = frozenset({"null", "none", "clear", ""})
+
+# "create" + "ing" is "createing". Spell the verbs out instead.
+_VERB = {
+    "create": "creating", "edit": "editing", "delete": "deleting",
+    "get": "reading", "list": "listing",
+}
+
 _RUN_FIELDS = (
     ("pipeline_id", "Pipeline ID"),
     ("workspace_id", "Workspace ID"),
@@ -125,6 +137,41 @@ def _scrub(value):
     if isinstance(value, list):
         return [_scrub(v) for v in value]
     return value
+
+
+# Confirmed against a live 2.11 platform: a condition task comparing
+# "{{ params.<name> }}" is rejected with
+#   Task '<key>' has an invalid reference: 'params.<name>'
+# so a condition cannot branch on a pipeline parameter. Only params is matched
+# here, because that is the reference the platform was observed to refuse;
+# anything else is left for its own validator to judge.
+_CONDITION_REF = re.compile(r"\{\{\s*(params\.[A-Za-z0-9_]*)", re.I)
+
+
+def _bad_condition_ref(task: dict) -> Optional[str]:
+    """The first unusable reference in a task's condition, if any."""
+    condition = task.get("condition_task")
+    if not isinstance(condition, dict):
+        return None
+    for field in ("left", "right"):
+        value = condition.get(field)
+        if isinstance(value, str):
+            found = _CONDITION_REF.search(value)
+            if found:
+                return found.group(1)
+    return None
+
+
+def _still_being_set_up(error) -> bool:
+    """Is this the scheduler's registration window rather than a real 404?
+
+    Creating a pipeline succeeds before its DAG has been parsed, and a trigger
+    in that window answers 404 with "still being set up". Read as an ordinary
+    not-found it sends the caller hunting for a missing pipeline or recreating
+    one that already exists.
+    """
+    text = str(error).lower()
+    return "still being set up" in text or "still being setup" in text
 
 
 def _task_job_run(instance: dict):
@@ -317,6 +364,21 @@ def _check_tasks(tasks) -> Optional[str]:
             )
         seen.add(key)
 
+        bad_ref = _bad_condition_ref(task)
+        if bad_ref:
+            return (
+                f"Error: task {key!r} refers to {bad_ref!r} in its condition. "
+                "HINT: a condition expression cannot read pipeline params — "
+                "the platform rejects it with \"invalid reference\". A "
+                "condition can only compare values the scheduler resolves "
+                "itself, so it cannot branch on a parameter or on a value an "
+                "earlier task computed. Put the check in a task that can "
+                "fail instead: a notebook that raises on a bad result fails "
+                "its own task, and every task downstream of it is skipped "
+                "under run_if 'All Succeeded', which is the same gate with a "
+                "readable log."
+            )
+
         present = [t for t in _TASK_TYPES if task.get(t) is not None]
         if not present:
             return (
@@ -469,7 +531,9 @@ async def list_pipeline_lookups(
         "task_key and exactly one task-type key, e.g. "
         "{'task_key':'load','notebook_task':{'job_id':1001}}. A cron schedule "
         "also needs schedule_timezone, and schedule_cron and "
-        "schedule_interval are mutually exclusive. "
+        "schedule_interval are mutually exclusive. A condition_task cannot "
+        "read pipeline params or an earlier task's output, so a data check "
+        "belongs in a notebook that raises rather than in a condition. "
         "action='edit' REPLACES the whole definition — the platform has no "
         "partial update, so every field listed as required must be sent or "
         "its contents are lost; read the current definition with action='get' "
@@ -746,7 +810,16 @@ async def manage_pipeline(
                 body[key] = value
         if schedule_cron is not None:
             body["schedule_cron"] = (
-                None if schedule_cron == "null" else schedule_cron)
+                None if str(schedule_cron).strip().lower() in _CLEAR
+                else schedule_cron)
+        elif action == "edit":
+            # An edit replaces the whole definition, so "no cron given" says
+            # the pipeline runs on demand. The sentinel for clearing one also
+            # cannot be relied on: an MCP client parses the string "null" into
+            # a JSON null before the tool sees it, so a caller asking to clear
+            # the schedule is indistinguishable from one omitting it. Both
+            # mean the same thing here, so set it rather than refuse.
+            body["schedule_cron"] = None
         if schedule_interval is not None:
             body["schedule_interval"] = schedule_interval
         if tags is not None:
@@ -765,7 +838,8 @@ async def manage_pipeline(
             # "On Start" notification the write schema cannot express -- so
             # reconstructing a body from a GET would quietly drop things.
             # Refusing with the list is the only honest option.
-            missing = [f for f in _EDIT_REQUIRED if f not in body]
+            missing = [f for f in _EDIT_REQUIRED
+                       if f not in body and f != "schedule_cron"]
             if missing:
                 return (
                     "Error: action='edit' replaces the whole pipeline "
@@ -799,7 +873,7 @@ async def manage_pipeline(
             return problem
         if action in ("create", "edit"):
             return (
-                f"Error {action}ing pipeline: {e}. HINT: every task needs "
+                f"Error {_VERB.get(action, action)} pipeline: {e}. HINT: every task needs "
                 "task_key and exactly one task-type key; a cron schedule "
                 "needs schedule_timezone. Job and notebook ids referenced by "
                 "tasks must exist in this workspace — list_job_configurations "
@@ -820,7 +894,10 @@ async def manage_pipeline(
 
 @mcp.tool(
     description=(
-        "Triggers one run of a pipeline now, outside its schedule. Returns "
+        "Triggers one run of a pipeline now, outside its schedule. A "
+        "pipeline created moments ago is not runnable until the scheduler has "
+        "parsed its DAG; until then this reports that it is still being set "
+        "up, which is a wait, not a failure. Returns "
         "the new run's dag_run_id — a STRING such as "
         "'manual__2026-02-27T14:33:52.124746+00:00', not a number — together "
         "with its state, which starts at 'queued'. Pass that dag_run_id to "
@@ -856,12 +933,26 @@ async def trigger_pipeline(
             )
         return _as_json(data)
     except Exception as e:
+        if _still_being_set_up(e):
+            return (
+                f"Pipeline {pipeline_id} is not runnable yet: the scheduler "
+                "has not finished registering it. HINT: this is a wait, not a "
+                "failure — the pipeline exists and the definition was "
+                "accepted. The platform answers 404 with 'still being set up' "
+                "until the DAG has been parsed, which can take a few minutes "
+                "on a busy or on-prem deployment. Retry the same call; do not "
+                "recreate the pipeline, and do not go looking for a missing "
+                "id or a stopped cluster, as neither is the cause. If it has "
+                "not cleared after several minutes, check whether the "
+                "scheduler is healthy with manage_pipeline(action='list'): a "
+                "listing that reports airflow_unavailable, or that cannot "
+                "resolve the paused state, means the scheduler is the problem."
+            )
         return (
-            f"Error triggering pipeline: {e}. HINT: a paused pipeline still "
-            "accepts a manual trigger, but a pipeline at its max_active_runs "
-            "queues the run. Confirm the pipeline exists with "
-            "manage_pipeline(action='list'), and that the clusters its tasks "
-            "use are RUNNING with list_clusters."
+            f"Error triggering pipeline: {e}. HINT: a pipeline already at its "
+            "max_active_runs queues the run rather than starting one. Confirm "
+            "the pipeline exists with manage_pipeline(action='list'), and "
+            "that the clusters its tasks use are RUNNING with list_clusters."
         )
 
 

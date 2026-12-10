@@ -6,9 +6,16 @@ that carries the scheduler's infrastructure detail straight through, and an
 error response whose `error_message` describes only the first of several
 problems. Both are pinned here.
 """
+import asyncio
+
 from yeedu_mcp_server.tools.pipeline import (
+    _CLEAR,
     _RUN_TASK_CAP,
+    _VERB,
+    _bad_condition_ref,
     _check_tasks,
+    _still_being_set_up,
+    manage_pipeline,
     _pipeline_rows,
     _problems,
     _run_report,
@@ -340,3 +347,95 @@ def test_task_job_run_is_found_wherever_the_run_reports_it():
     assert _task_job_run({"spark_job_run_info": {"job_run_id": 88}}) == 88
     assert _task_job_run({"pipeline_run_info": {"run_id": 99}}) == 99
     assert _task_job_run(_live_instance("wait_0", "failed")) is None
+
+
+# ---------------------------------------------------------------------------
+# Problems met while building a real pipeline on a live 2.11 platform
+
+def test_a_new_pipeline_s_setup_window_is_not_a_missing_pipeline():
+    """Creating a pipeline succeeds before its DAG is parsed, and a trigger in
+    that window answers 404. Read as an ordinary not-found it sends the caller
+    hunting for a missing id or recreating what already exists."""
+    live = ("Yeedu API error: Pipeline 1393 is still being set up. "
+            "Try again in a minute. (HTTP 404)")
+    assert _still_being_set_up(Exception(live))
+    assert _still_being_set_up(Exception(live.upper()))
+    assert _still_being_set_up(Exception("pipeline is still being setup"))
+
+
+def test_a_real_not_found_is_still_a_real_not_found():
+    assert not _still_being_set_up(Exception("Pipeline 999 not found (HTTP 404)"))
+    assert not _still_being_set_up(Exception("connection refused"))
+
+
+def test_a_condition_cannot_read_pipeline_params():
+    """Live 2.11 refused this with: Task 'gate_load' has an invalid
+    reference: 'params.load_gold'."""
+    task = {
+        "task_key": "gate_load",
+        "condition_task": {"op": "EQUAL_TO",
+                           "left": "{{ params.load_gold }}",
+                           "right": "yes"},
+    }
+    assert _bad_condition_ref(task) == "params.load_gold"
+    out = _check_tasks([task])
+    assert out is not None
+    assert "params.load_gold" in out
+    # It must say what to do instead, not merely refuse.
+    assert "raises" in out
+
+
+def test_the_params_reference_is_caught_on_either_side():
+    left = {"task_key": "c", "condition_task": {"left": "{{params.a}}", "right": "1"}}
+    right = {"task_key": "c", "condition_task": {"left": "1", "right": "{{ params.b }}"}}
+    assert _bad_condition_ref(left) == "params.a"
+    assert _bad_condition_ref(right) == "params.b"
+
+
+def test_other_condition_references_are_left_to_the_platform():
+    """Only params was observed to be refused. Guessing at the rest would
+    refuse pipelines that work."""
+    ok = {"task_key": "c",
+          "condition_task": {"op": "EQUAL_TO",
+                             "left": "{{ job.start_time.is_weekday }}",
+                             "right": "true"}}
+    assert _bad_condition_ref(ok) is None
+    assert _check_tasks([ok]) is None
+
+
+def test_a_non_condition_task_is_not_searched_for_references():
+    task = {"task_key": "n", "notebook_task": {"job_id": 1}}
+    assert _bad_condition_ref(task) is None
+    assert _bad_condition_ref({"task_key": "x", "condition_task": None}) is None
+
+
+def test_error_verbs_are_spelled_not_concatenated():
+    """f"{action}ing" renders createing, deleteing and geting."""
+    assert _VERB["create"] == "creating"
+    assert _VERB["delete"] == "deleting"
+    assert _VERB["get"] == "reading"
+    for verb in _VERB.values():
+        assert "eing" not in verb
+
+
+def test_edit_does_not_demand_a_cron_it_cannot_be_given():
+    """An edit replaces everything, so the required-field guard is what stops
+    a caller wiping the task list by accident. But schedule_cron could not be
+    satisfied at all: the documented sentinel for clearing it is the string
+    "null", and an MCP client parses that into a JSON null before the tool
+    sees it, so the field arrived absent however it was passed. That made edit
+    impossible for every pipeline with no cron schedule.
+    """
+    out = asyncio.run(manage_pipeline(
+        action="edit", workspace_id=1, pipeline_id=1, name="x"))
+    assert out.startswith("Error: action='edit'")
+    named_missing = out.split("HINT")[0]
+    assert "schedule_cron" not in named_missing
+    # The fields whose loss actually destroys something are still guarded.
+    for field in ("tasks", "tags", "params", "max_active_runs",
+                  "is_paused", "email_notifications"):
+        assert field in named_missing, field
+
+
+def test_a_cron_can_be_cleared_by_any_plausible_sentinel():
+    assert "null" in _CLEAR and "none" in _CLEAR and "clear" in _CLEAR
