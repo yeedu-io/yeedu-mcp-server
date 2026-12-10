@@ -540,47 +540,54 @@ _NETWORK_RULES = {
 _CLOUD_ENV_FIELDS = (
     "name", "description", "cloud_provider_id", "availability_zone_id",
     "network_conf_id", "cloud_project", "credential_config_id",
-    "boot_disk_image_id", "labels", "endpoint", "onprem_node_names",
+    "boot_disk_x86_image_id", "boot_disk_aarch_image_id",
+    "labels", "endpoint", "onprem_node_names",
 )
+
+#: 2.11.0 split the single boot disk image in two, one per CPU architecture, so
+#: one environment can build both x86_64 and aarch64 clusters. Neither key is
+#: in the schema's `required` list -- the rule that at least one must be set is
+#: a database CHECK, so a body carrying neither is accepted by the request
+#: validator and then fails in the database. Enforced in the tool instead.
+_BOOT_DISK_KEYS = ("boot_disk_x86_image_id", "boot_disk_aarch_image_id")
 
 _CLOUD_ENV_RULES = {
     "cloud": {
         "create": (
             ("name", "cloud_provider_id", "credential_config_id",
-             "boot_disk_image_id", "network_conf_id", "availability_zone_id",
-             "cloud_project"),
-            ("description", "labels"),
+             "network_conf_id", "availability_zone_id", "cloud_project"),
+            ("description", "labels") + _BOOT_DISK_KEYS,
         ),
         "edit": (
             (),
             ("name", "description", "availability_zone_id", "network_conf_id",
-             "cloud_project", "credential_config_id", "boot_disk_image_id",
-             "labels"),
+             "cloud_project", "credential_config_id",
+             "labels") + _BOOT_DISK_KEYS,
         ),
     },
     "onprem": {
         "create": (
             ("name", "cloud_provider_id", "credential_config_id",
-             "boot_disk_image_id", "network_conf_id", "endpoint",
-             "onprem_node_names"),
-            ("description", "labels"),
+             "network_conf_id", "endpoint", "onprem_node_names"),
+            ("description", "labels") + _BOOT_DISK_KEYS,
         ),
         "edit": (
             (),
             ("name", "description", "network_conf_id", "credential_config_id",
-             "boot_disk_image_id", "labels", "endpoint", "onprem_node_names"),
+             "labels", "endpoint",
+             "onprem_node_names") + _BOOT_DISK_KEYS,
         ),
     },
     "oci": {
         "create": (
             ("name", "cloud_provider_id", "credential_config_id",
-             "boot_disk_image_id", "network_conf_id", "availability_zone_id"),
-            ("description", "labels"),
+             "network_conf_id", "availability_zone_id"),
+            ("description", "labels") + _BOOT_DISK_KEYS,
         ),
         "edit": (
             (),
             ("name", "description", "availability_zone_id", "network_conf_id",
-             "credential_config_id", "boot_disk_image_id", "labels"),
+             "credential_config_id", "labels") + _BOOT_DISK_KEYS,
         ),
     },
 }
@@ -1138,7 +1145,10 @@ async def manage_volume_config(
         "All three must exist first. "
         "action: create, list, get, edit, delete, search, list_onprem_nodes. "
         "create always needs name, cloud_provider_id, credential_config_id, "
-        "network_conf_id and boot_disk_image_id. GCP/AWS/Azure additionally need "
+        "network_conf_id, plus a boot disk image for at least one CPU "
+        "architecture — boot_disk_x86_image_id, boot_disk_aarch_image_id or "
+        "both, which is what decides whether this environment can build "
+        "x86_64 clusters, aarch64 ones, or either. GCP/AWS/Azure additionally need "
         "availability_zone_id and cloud_project; OCI needs availability_zone_id only; "
         "OnPrem needs endpoint and onprem_node_names instead and accepts neither "
         "availability_zone_id nor cloud_project. Fields a provider does not accept are "
@@ -1166,9 +1176,28 @@ async def manage_cloud_env(
         default=None,
         description="Network configuration id from manage_network_config(action='list'). Required on create",
     ),
+    boot_disk_x86_image_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Boot disk image for x86_64 machines, from "
+            "manage_boot_disk_image(action='list'). Set this, "
+            "boot_disk_aarch_image_id, or both — an environment needs at least "
+            "one, and only the architectures it has an image for can be built"
+        ),
+    ),
+    boot_disk_aarch_image_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Boot disk image for aarch64 (Arm) machines, from "
+            "manage_boot_disk_image(action='list')"
+        ),
+    ),
     boot_disk_image_id: Optional[int] = Field(
         default=None,
-        description="Boot disk image id from manage_boot_disk_image(action='list'). Required on create",
+        description=(
+            "REMOVED on this platform version — do not use. Pass "
+            "boot_disk_x86_image_id or boot_disk_aarch_image_id instead"
+        ),
     ),
     availability_zone_id: Optional[int] = Field(
         default=None,
@@ -1228,6 +1257,20 @@ async def manage_cloud_env(
                 return "No OnPrem nodes found at that endpoint."
             return _csv(rows)
 
+        if _provided(boot_disk_image_id):
+            # A single boot disk image was how 2.10.x spelled this. The key no
+            # longer exists, so passing it would either be rejected outright or
+            # quietly build an environment with no image at all.
+            return (
+                "Error: boot_disk_image_id no longer exists — this platform "
+                "takes one image per CPU architecture. HINT: pass "
+                "boot_disk_x86_image_id for x86_64 machines, "
+                "boot_disk_aarch_image_id for aarch64 (Arm) machines, or both "
+                "for an environment that builds either. "
+                "manage_boot_disk_image(action='list') reports each image's "
+                "architecture_type."
+            )
+
         body: Dict[str, Any] = {}
         if action in ("create", "edit"):
             body = _body(
@@ -1235,7 +1278,8 @@ async def manage_cloud_env(
                 description=description,
                 credential_config_id=credential_config_id,
                 network_conf_id=network_conf_id,
-                boot_disk_image_id=boot_disk_image_id,
+                boot_disk_x86_image_id=boot_disk_x86_image_id,
+                boot_disk_aarch_image_id=boot_disk_aarch_image_id,
                 availability_zone_id=availability_zone_id,
                 cloud_project=cloud_project,
                 labels=_as_labels(labels),
@@ -1248,6 +1292,21 @@ async def manage_cloud_env(
                         "Error: create needs cloud_provider_id. Hint: Call "
                         "list_compute_lookups(kind='cloud_providers') "
                         "(0=gcp, 1=aws, 2=azure, 3=onprem, 4=oci)."
+                    )
+                if not any(_provided(v) for v in
+                           (boot_disk_x86_image_id, boot_disk_aarch_image_id)):
+                    # Not enforced by the request validator: the "at least one"
+                    # rule is a database CHECK, so omitting both gets past the
+                    # schema and fails deeper, where the error names a
+                    # constraint rather than a parameter.
+                    return (
+                        "Error: create needs a boot disk image for at least "
+                        "one CPU architecture. HINT: pass "
+                        "boot_disk_x86_image_id, boot_disk_aarch_image_id, or "
+                        "both; manage_boot_disk_image(action='list') reports "
+                        "each image's architecture_type, and a cluster can "
+                        "only be built on an architecture this environment has "
+                        "an image for."
                     )
                 body["cloud_provider_id"] = cloud_provider_id
                 provider_id: Optional[int] = cloud_provider_id

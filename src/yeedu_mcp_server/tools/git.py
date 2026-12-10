@@ -42,8 +42,13 @@ def _parse_file_paths(fp: Optional[Union[List[str], str]]) -> Optional[List[str]
 
 
 #: The providers `express-openapi-validator` accepts for a clone, from the
-#: `CloneGitRepoToWorkspace` enum. It is shorter than the list the platform
-#: supports credentials for, and a value outside it fails the whole request.
+#: `CloneGitRepoToWorkspace` enum. A value outside it fails the whole request.
+#:
+#: BitBucket Cloud is accepted by the enum but has no branch in either switch
+#: of `validateGitRepoBeforeCloning` (`utils/GitUtils.js`), and
+#: `GitService.js` names the other three explicitly before calling it -- so a
+#: BitBucket clone is not pre-validated at all rather than being rejected.
+#: Nothing to enforce here, but it is why the tool points at the clone log.
 _GIT_PROVIDERS = {
     "GitHub",
     "BitBucket Cloud",
@@ -83,7 +88,12 @@ def _workspace_path(path: str) -> str:
         "manage_git_credential if the clone is rejected for authentication. "
         "The clone runs in the background: this returns the new folder's "
         "workspace_file_id, which git_clone_status then polls: job_status goes "
-        "INITIATED -> CLONE_STARTED -> COMPLETED, or FAILED."
+        "INITIATED -> CLONE_STARTED -> COMPLETED, or FAILED. "
+        "For GitHub, GitLab and Azure DevOps the platform checks the "
+        "repository, branch and size before starting, so a bad URL or a "
+        "missing branch comes back immediately. BitBucket Cloud skips that "
+        "check, so a BitBucket clone always appears to start: read "
+        "git_clone_status before reporting it as working."
     ),
     annotations={"idempotentHint": True}
 )

@@ -18,6 +18,7 @@ from yeedu_mcp_server.tools.access import (
     _role_rows,
 )
 from yeedu_mcp_server.tools.metastore import _linked_secret, _link_table
+from yeedu_mcp_server.tools.cluster import _boot_disk_line, _ssh_key_summary
 from yeedu_mcp_server.tools.notebook import _widget_rows, _widget_value_report
 from yeedu_mcp_server.tools.secrets import _csv_cell, _token_table
 from yeedu_mcp_server.tools.git import _scrub_log, _workspace_path
@@ -610,3 +611,59 @@ def test_widget_value_falls_back_to_the_default_when_both_are_null():
     out = _widget_value_report("env", 1810365, {
         "resolved_value": None, "widget_value": None})
     assert "default" in out
+
+
+# ---------------------------------------------------------------------------
+# A boot disk image as 2.11.0 nests it. Two shapes are live: this inner record
+# is identical in both, but it hangs off `boot_disk_images.boot_disk_x86_image`
+# on a cluster read and off a flat `boot_disk_x86_image` on a cloud-env read.
+# openapi.yaml documents a third shape that matches neither.
+# ---------------------------------------------------------------------------
+_BOOT_DISK_X86 = {
+    "boot_disk_image_id": 61,
+    "boot_disk_image_name": "ubuntu-2204-x86",
+    "description": "Ubuntu 22.04 base image",
+    "cloud_provider_id": 1,
+    "linux_distro": {
+        "linux_distro_id": 3,
+        "distro_name": "Ubuntu",
+        "distro_version": "22.04",
+    },
+    "architecture_type": {
+        "machine_architecture_type_id": 1,
+        "machine_architecture_type": "x86_64",
+    },
+    "boot_disk_image": "ami-0abcdef1234567890",
+}
+
+
+def test_boot_disk_reads_the_inner_name_key():
+    """The inner record spells its name boot_disk_image_name, not name."""
+    line = _boot_disk_line(_BOOT_DISK_X86)
+    assert "ubuntu-2204-x86" in line
+    assert "id 61" in line
+    assert "ami-0abcdef1234567890" in line
+    assert "Ubuntu 22.04" in line
+    assert "N/A" not in line
+
+
+def test_an_unset_architecture_is_not_missing_data():
+    """Either architecture may be null, which means this environment cannot
+    build clusters of that architecture — not that the read failed."""
+    assert _boot_disk_line({}) == "not configured"
+    assert _boot_disk_line(None) == "not configured"
+
+
+def test_ssh_keys_are_summarised_by_owner_not_dumped():
+    out = _ssh_key_summary([
+        "ssh-rsa AAAAB3NzaC1yc2EAAAA alice@corp",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAB bob@corp",
+    ])
+    assert out.startswith("2 (")
+    assert "alice@corp" in out and "bob@corp" in out
+    assert "AAAAB3" not in out
+
+
+def test_no_ssh_keys_reads_as_none():
+    assert _ssh_key_summary(None) == "none"
+    assert _ssh_key_summary([]) == "none"

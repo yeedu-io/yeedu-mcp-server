@@ -273,8 +273,16 @@ async def get_cluster_details(
             availability_zone = cloud_env.get("availability_zone", {}) or {}
             network_config = cloud_env.get("network_config", {}) or {}
             credentials_config = cloud_env.get("credentials_config", {}) or {}
-            boot_disk_image = cloud_env.get("boot_disk_image", {}) or {}
-            linux_distro = boot_disk_image.get("linux_distro", {}) or {}
+            # 2.11.0 split one boot disk image into one per CPU architecture
+            # and moved them under `boot_disk_images`, keyed
+            # boot_disk_x86_image / boot_disk_aarch_image, either of which is
+            # null. A cluster is built on exactly one architecture, so the
+            # image that applies is the one matching its machine type -- but
+            # the cluster record does not repeat that choice, so both are
+            # reported rather than guessing which one this cluster booted.
+            boot_disk_images = cloud_env.get("boot_disk_images", {}) or {}
+            boot_disk_x86 = boot_disk_images.get("boot_disk_x86_image") or {}
+            boot_disk_aarch = boot_disk_images.get("boot_disk_aarch_image") or {}
 
             spark_infra_version = data.get("spark_infra_version", {}) or {}
             engine_cluster_spark_config = data.get(
@@ -389,12 +397,9 @@ async def get_cluster_details(
                 f"Credentials Config ID: {credentials_config.get('credentials_conf_id', 'N/A')}",
                 f"Credentials Config Name: {credentials_config.get('credentials_conf_name', 'N/A')}",
                 f"Credential Type: {credentials_config.get('credential_type', {}).get('name', 'N/A')}",
-                # Boot Disk Image
-                f"Boot Disk Image ID: {boot_disk_image.get('boot_disk_image_id', 'N/A')}",
-                f"Boot Disk Image Name: {boot_disk_image.get('boot_disk_image_name', 'N/A')}",
-                f"Boot Disk Image: {boot_disk_image.get('boot_disk_image', 'N/A')}",
-                f"Linux Distro: {linux_distro.get('distro_name', 'N/A')}",
-                f"Distro Version: {linux_distro.get('distro_version', 'N/A')}",
+                # Boot Disk Images — one per architecture, either may be unset
+                f"Boot Disk (x86_64): {_boot_disk_line(boot_disk_x86)}",
+                f"Boot Disk (aarch64): {_boot_disk_line(boot_disk_aarch)}",
                 # Spark Infrastructure Version
                 f"Spark Infra Version ID: {spark_infra_version.get('spark_infra_version_id', 'N/A')}",
                 f"Spark Docker Image: {spark_infra_version.get('spark_docker_image_name', 'N/A')}",
@@ -1289,6 +1294,31 @@ async def cluster_action(
 #: pattern is `^ssh-rsa\s+.+` -- an ed25519 or ecdsa key is rejected with a
 #: pattern error that does not say which key or why, so it is checked here.
 _SSH_KEY_CAP = 10
+
+
+def _boot_disk_line(image: dict) -> str:
+    """Describe one architecture's boot disk image on a single line.
+
+    The inner record spells its name `boot_disk_image_name`, not `name`, and
+    carries the cloud image reference separately as `boot_disk_image`. An
+    architecture with no image configured is null, which is not missing data --
+    it means the environment cannot build clusters of that architecture.
+    """
+    if not image:
+        return "not configured"
+    bits = [
+        f"{image.get('boot_disk_image_name', 'N/A')} "
+        f"(id {image.get('boot_disk_image_id', 'N/A')})"
+    ]
+    reference = image.get("boot_disk_image")
+    if reference:
+        bits.append(str(reference))
+    distro = image.get("linux_distro") or {}
+    if distro.get("distro_name"):
+        bits.append(
+            f"{distro.get('distro_name')} {distro.get('distro_version', '')}".strip()
+        )
+    return " | ".join(bits)
 
 
 def _ssh_key_summary(keys) -> str:
