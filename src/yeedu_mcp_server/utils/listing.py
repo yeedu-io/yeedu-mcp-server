@@ -20,6 +20,7 @@ and anything else keeps raising:
     No cluster instances found.                              -> empty
     No cluster instance matches were found for ... 'x'.      -> empty
     No Spark job run were found within ... workspace id: 348 -> empty
+    Notebook 1801743 has no widgets.                         -> empty
     The provided cluster config id: 999999 is not found ...  -> error
 
 An unfamiliar 404 therefore surfaces as an error rather than being quietly
@@ -34,6 +35,15 @@ from typing import Any, Dict, Optional
 #: "The provided", and "not found" does not match `^no\b` because the word
 #: boundary rejects the "t" in "not".
 _EMPTY_LISTING = re.compile(r"^no\b.*\bfound\b", re.I | re.S)
+
+#: 2.11.0 words the notebook-widget collection differently -- "Notebook 1801743
+#: has no widgets." and "This notebook has no widgets." -- which opens with the
+#: subject rather than with "No" and never says "found". Matched as its own
+#: shape rather than by loosening the pattern above, because the whole point of
+#: matching positively is that an unfamiliar 404 keeps raising. Anchored at the
+#: end of the message so it reads "<subject> has no <things>" and cannot catch
+#: a reference-not-found, which never uses that phrasing.
+_EMPTY_COLLECTION = re.compile(r"\bhas no \w+\b\.?\s*$", re.I)
 
 _PREFIX = "Yeedu API error:"
 
@@ -51,7 +61,9 @@ def is_empty_listing(exc: BaseException) -> bool:
     """True when this 404 means the filters matched nothing."""
     if getattr(exc, "status_code", None) != 404:
         return False
-    return bool(_EMPTY_LISTING.match(api_detail(exc)))
+    detail = api_detail(exc)
+    return bool(_EMPTY_LISTING.match(detail)
+                or _EMPTY_COLLECTION.search(detail))
 
 
 def describe_filters(filters: Dict[str, Any]) -> str:

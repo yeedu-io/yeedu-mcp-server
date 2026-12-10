@@ -34,6 +34,11 @@ EMPTY_MESSAGES = [
     "No cluster instance matches were found for the provided cluster name: 'x'.",
     "No Spark job run were found within the provided workspace id: 348.",
     "No clusters found.",
+    # 2.11.0 reworded the notebook-widget collection: the subject comes first
+    # and "found" is gone, so the original pattern classified an empty widget
+    # list as a hard error.
+    "Notebook 1801743 has no widgets.",
+    "This notebook has no widgets.",
 ]
 
 REAL_ERRORS = [
@@ -41,6 +46,10 @@ REAL_ERRORS = [
     "The provided cluster config name: 'no-such-conf' is not found in cluster "
     "configurations.",
     "You don't have the sufficient permission to perform GET on /api/v1/clusters",
+    # "has no" only reads as an empty collection at the end of the message;
+    # mid-sentence it is part of a real complaint.
+    "The provided notebook has no widgets configured, so it cannot be run with "
+    "parameters.",
 ]
 
 
@@ -128,3 +137,27 @@ def test_no_tool_advertises_a_status_the_api_rejects():
     schemas = json.dumps([t.inputSchema for t in asyncio.run(mcp.list_tools())])
     for bogus in ("RESIZING_UP", "RESIZING_DOWN", "RESIZING UP", "RESIZING DOWN"):
         assert bogus not in schemas, f"a tool still advertises {bogus}"
+
+
+def test_the_2_11_widget_wording_is_an_empty_collection():
+    """2.11.0 phrases an empty widget list as "<subject> has no widgets.",
+    which opens with the subject and never says "found". Before this was
+    matched, manage_notebook_widget(action='list') on a notebook with no
+    widgets surfaced the 404 as a platform error -- the same defect that
+    `is_empty_listing` exists to prevent for mounts."""
+    assert is_empty_listing(err("Notebook 1801743 has no widgets."))
+    assert is_empty_listing(err("This notebook has no widgets."))
+
+
+def test_has_no_still_needs_a_404():
+    """The wording is only trusted on a 404. A 500 saying the same thing is a
+    platform fault, not an empty result."""
+    assert not is_empty_listing(err("This notebook has no widgets.", status=500))
+
+
+def test_a_reference_not_found_is_still_an_error():
+    """The reference-not-found shape never uses "has no", so widening the
+    predicate must not have made a misspelled filter look like an all-clear."""
+    assert not is_empty_listing(
+        err("The provided cluster config id: 999999 is not found in cluster "
+            "configurations."))

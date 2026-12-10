@@ -721,7 +721,7 @@ async def manage_token(
                     f"--timeout={timeout or '<24h | 2 days | infinity>'}"
                 ),
                 ui_nav="user button → Settings → USER → Tokens → + Token",
-                ui_path="settings/tokens",
+                ui_path="settings/user-token",
                 next_step="manage_token(action='list') to see it listed by id",
                 role_note=(
                     "every role; the token carries the roles of the user who created it, "
