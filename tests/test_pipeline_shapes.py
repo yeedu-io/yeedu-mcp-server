@@ -7,10 +7,13 @@ error response whose `error_message` describes only the first of several
 problems. Both are pinned here.
 """
 from yeedu_mcp_server.tools.pipeline import (
+    _RUN_TASK_CAP,
     _check_tasks,
     _pipeline_rows,
     _problems,
+    _run_report,
     _scrub,
+    _task_job_run,
 )
 
 
@@ -201,3 +204,139 @@ def test_a_paused_pipeline_says_so():
         "schedule_cron": "15 6 * * *",
     }])
     assert "paused" in out
+
+
+# ---------------------------------------------------------------------------
+# One run's report must not grow with the pipeline's size
+#
+# Captured from a live 2.11 get_pipeline_run. The raw response carries one
+# task instance per task plus a complete snapshot of the definition, and
+# pipelines of a thousand tasks exist on the platform, so dumping the payload
+# exhausts an agent's context in a single call. It also carries the Airflow
+# operator class and the scheduler's queueing bookkeeping, which describe how
+# the task was run rather than what it did.
+
+def _live_instance(task_id, state, **over):
+    """One task instance exactly as the live run reported it."""
+    base = {
+        "pipeline_task_id": 50970,
+        "id": "01a228af-600f-78f2-af76-c584dcd03416",
+        "task_id": task_id,
+        "dag_id": "1294_1259",
+        "dag_run_id": "manual__2026-11-29T19:01:51.719577+00:00",
+        "map_index": -1,
+        "state": state,
+        "try_number": 1,
+        "max_tries": 0,
+        "duration": 1.512145,
+        "task_display_name": task_id,
+        "priority_weight": 1,
+        "operator": "PythonSensor",
+        "queued_when": "2026-11-29T19:01:52.518553Z",
+        "scheduled_when": "2026-11-29T19:01:52.383303Z",
+        "rendered_fields": {},
+        "rendered_map_index": None,
+        "pipeline_task_type": {"pipeline_task_type_id": 10, "name": "Sleep"},
+        "task_run_condition": {"task_run_condition_id": 1,
+                               "name": "All Succeeded"},
+        "pipeline_run_info": None,
+        "spark_job_run_info": None,
+        "task_position": 0,
+    }
+    base.update(over)
+    return base
+
+
+def _live_run(n_tasks=2, failed=1):
+    return {
+        "pipeline_id": 1259,
+        "workspace_id": 1294,
+        "dag_run_id": "manual__2026-11-29T19:01:51.719577+00:00",
+        "dag_id": "1294_1259",
+        "run_type": "manual",
+        "state": "failed",
+        "triggered_by": "rest_api",
+        "logical_date": "2026-11-29T19:01:51.691000Z",
+        "queued_at": "2026-11-29T19:01:51.729980Z",
+        "start_date": "2026-11-29T19:01:52.351113Z",
+        "end_date": "2026-11-29T19:01:58.014813Z",
+        "data_interval_start": "2026-11-29T19:01:51.691000Z",
+        "last_scheduling_decision": "2026-11-29T19:01:57.926278Z",
+        "conf": {},
+        "note": None,
+        "dag_versions": [{"id": "01a228a2-e1f6-7904-8dbb-827215e70e19",
+                          "bundle_name": "dags-folder",
+                          "bundle_url": None}],
+        "task_instances": [
+            _live_instance(f"wait_{i}",
+                           "failed" if i < failed else "skipped")
+            for i in range(n_tasks)
+        ],
+        "definition": {
+            "source": "snapshot",
+            "effective_from": "2026-11-29T18:48:06.522975+00:00",
+            "tasks": [{"name": f"wait_{i}", "sleep_task": {"seconds": 900}}
+                      for i in range(n_tasks)],
+        },
+    }
+
+
+def test_run_report_states_the_run():
+    out = _run_report(_scrub(_live_run()))
+    assert "manual__2026-11-29T19:01:51.719577+00:00" in out
+    assert "1294_1259" in out
+    assert "State: failed" in out
+    assert "Run type: manual" in out
+
+
+def test_run_report_drops_the_scheduler_s_own_bookkeeping():
+    out = _run_report(_scrub(_live_run()))
+    for leaked in ("PythonSensor", "priority_weight", "rendered_fields",
+                   "dags-folder", "queued_when", "scheduled_when",
+                   "last_scheduling_decision", "data_interval_start"):
+        assert leaked not in out, leaked
+
+
+def test_run_report_does_not_grow_with_the_pipeline():
+    """A thousand-task run must not answer with a thousand rows."""
+    small = _run_report(_scrub(_live_run(n_tasks=20, failed=12)))
+    huge = _run_report(_scrub(_live_run(n_tasks=1000, failed=900)))
+    assert len(huge) < 2 * len(small)
+    assert huge.count("\n") < 40
+
+
+def test_run_report_tallies_every_task_state():
+    out = _run_report(_scrub(_live_run(n_tasks=20, failed=12)))
+    assert "Tasks: 20" in out
+    assert "12 failed" in out
+    assert "8 skipped" in out
+
+
+def test_run_report_names_the_failures_up_to_the_cap():
+    out = _run_report(_scrub(_live_run(n_tasks=1000, failed=900)))
+    assert "wait_0" in out
+    assert f"and {900 - _RUN_TASK_CAP} more" in out
+    assert "list_pipeline_task_instances" in out
+
+
+def test_run_report_summarises_the_definition_snapshot():
+    """A run keeps the definition as it was, which is worth saying but not
+    worth reprinting once per task."""
+    out = _run_report(_scrub(_live_run(n_tasks=1000)))
+    assert "snapshot" in out
+    assert "1000 task(s)" in out
+    assert "sleep_task" not in out
+
+
+def test_run_report_survives_a_run_with_no_tasks():
+    run = _live_run()
+    run["task_instances"] = []
+    run["definition"] = None
+    assert "State: failed" in _run_report(_scrub(run))
+
+
+def test_task_job_run_is_found_wherever_the_run_reports_it():
+    assert _task_job_run({"job_run_id": 77}) == 77
+    assert _task_job_run({"spark_job_run_info": {"job_run_id": 88}}) == 88
+    assert _task_job_run({"pipeline_run_info": {"run_id": 99}}) == 99
+    assert _task_job_run(_live_instance("wait_0", "failed")) is None

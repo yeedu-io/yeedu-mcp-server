@@ -79,7 +79,34 @@ _SCHEDULER_INTERNALS = frozenset({
     "hostname", "unixname", "pid", "executor", "executor_config",
     "queued_by_job_id", "pool", "pool_slots", "queue", "external_executor_id",
     "dag_version", "scheduler_delay", "triggerer_job", "trigger",
+    # Observed on a live 2.11 get_pipeline_run. These describe how the
+    # scheduler ran the task, not what the task did: the Airflow operator
+    # class, its queueing bookkeeping, and the code bundle it came from.
+    "operator", "priority_weight", "queued_when", "scheduled_when",
+    "rendered_fields", "rendered_map_index", "dag_versions",
+    "bundle_version", "bundle_name", "bundle_url",
+    "data_interval_start", "data_interval_end", "last_scheduling_decision",
+    "max_tries", "task_display_name", "run_after",
 })
+
+# A run of a large pipeline has one task instance per task, and pipelines of a
+# thousand tasks exist. Dumping them all is what the task-instance listing is
+# for, so the run report names only the tasks that did not succeed, capped.
+_RUN_TASK_CAP = 15
+
+_RUN_FIELDS = (
+    ("pipeline_id", "Pipeline ID"),
+    ("workspace_id", "Workspace ID"),
+    ("dag_run_id", "Run ID (dag_run_id)"),
+    ("dag_id", "Scheduler DAG ID"),
+    ("run_type", "Run type"),
+    ("state", "State"),
+    ("triggered_by", "Triggered by"),
+    ("logical_date", "Logical date"),
+    ("queued_at", "Queued at"),
+    ("start_date", "Started"),
+    ("end_date", "Ended"),
+)
 
 _PIPELINE_LOOKUPS = {
     "task_types": ("/api/v1/lookup_pipeline_task_type", "pipeline task type"),
@@ -98,6 +125,104 @@ def _scrub(value):
     if isinstance(value, list):
         return [_scrub(v) for v in value]
     return value
+
+
+def _task_job_run(instance: dict):
+    """The ordinary job run a task started, wherever the run reports it."""
+    direct = instance.get("job_run_id")
+    if direct:
+        return direct
+    for key in ("spark_job_run_info", "pipeline_run_info"):
+        nested = instance.get(key)
+        if isinstance(nested, dict):
+            found = nested.get("job_run_id") or nested.get("run_id")
+            if found:
+                return found
+    return None
+
+
+def _run_report(data) -> str:
+    """Render one pipeline run without growing with the pipeline's size.
+
+    The raw response carries every task instance plus a full snapshot of the
+    definition, so a thousand-task pipeline answers with a payload no agent
+    can read. The states are tallied, the tasks that did not succeed are named
+    up to a cap, and per-task detail is left to list_pipeline_task_instances,
+    which is the tool for it and is already tabular.
+    """
+    if not isinstance(data, dict):
+        return _as_json(_scrub(data))
+
+    lines = [f"{label}: {data.get(key, 'N/A')}" for key, label in _RUN_FIELDS]
+
+    conf = data.get("conf")
+    if conf:
+        lines.append(f"Run config: {conf}")
+    if data.get("note"):
+        lines.append(f"Note: {data['note']}")
+
+    instances = data.get("task_instances")
+    instances = instances if isinstance(instances, list) else []
+    if instances:
+        tally: dict = {}
+        for i in instances:
+            if isinstance(i, dict):
+                tally[i.get("state") or "unknown"] = tally.get(
+                    i.get("state") or "unknown", 0) + 1
+        summary = ", ".join(f"{n} {state}"
+                            for state, n in sorted(tally.items()))
+        lines.append(f"Tasks: {len(instances)} ({summary})")
+
+        unhappy = [i for i in instances if isinstance(i, dict)
+                   and (i.get("state") or "") not in ("success", "skipped")]
+        if unhappy:
+            lines.append("")
+            lines.append(f"Tasks that did not succeed ({len(unhappy)}):")
+            for i in unhappy[:_RUN_TASK_CAP]:
+                bits = [f"  {i.get('task_id', 'N/A')}",
+                        f"state={i.get('state', 'N/A')}",
+                        f"try={i.get('try_number', 'N/A')}"]
+                index = i.get("map_index", -1)
+                if index not in (-1, None):
+                    bits.append(f"iteration={index}")
+                if i.get("duration") is not None:
+                    bits.append(f"duration={i['duration']}s")
+                if i.get("branch_outcome"):
+                    bits.append(f"branch={i['branch_outcome']}")
+                job_run = _task_job_run(i)
+                if job_run:
+                    bits.append(f"job_run_id={job_run}")
+                lines.append(" ".join(bits))
+            if len(unhappy) > _RUN_TASK_CAP:
+                lines.append(
+                    f"  ... and {len(unhappy) - _RUN_TASK_CAP} more — see "
+                    "list_pipeline_task_instances for the full list"
+                )
+
+    definition = data.get("definition")
+    if isinstance(definition, dict):
+        tasks = definition.get("tasks")
+        count = len(tasks) if isinstance(tasks, list) else "N/A"
+        lines.append("")
+        lines.append(
+            f"Definition: {definition.get('source', 'N/A')} snapshot taken "
+            f"{definition.get('effective_from', 'N/A')}, {count} task(s). "
+            "A run keeps the definition as it was when it started, so editing "
+            "the pipeline does not change what a past run did. Read the "
+            "current definition with manage_pipeline(action='get')."
+        )
+
+    lines.append("")
+    lines.append(
+        "Per-task detail: list_pipeline_task_instances"
+        f"(workspace_id={data.get('workspace_id')}, "
+        f"pipeline_id={data.get('pipeline_id')}, "
+        f"dag_run_id='{data.get('dag_run_id')}'). "
+        "A task's own log: get_pipeline_task_logs. A task that started a job "
+        "run has a second log worth reading, get_job_run_logs on its "
+        "job_run_id."
+    )
+    return "\n".join(lines)
 
 
 def _as_json(data) -> str:
@@ -854,7 +979,7 @@ async def get_pipeline_run(
         problem = _problems(data)
         if problem:
             return problem
-        return _as_json(data)
+        return _run_report(_scrub(data))
     except Exception as e:
         return (
             f"Error reading pipeline run: {e}. HINT: run_id here is the "
