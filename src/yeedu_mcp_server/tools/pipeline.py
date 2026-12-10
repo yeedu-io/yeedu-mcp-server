@@ -95,6 +95,12 @@ _SCHEDULER_INTERNALS = frozenset({
 # for, so the run report names only the tasks that did not succeed, capped.
 _RUN_TASK_CAP = 15
 
+# A task that has not started yet reports no state at all, which must not read
+# as "unknown" (sounds broken) or as "did not succeed" (it has not been given
+# the chance). Only these states mean the task is finished and went wrong.
+_TASK_FAILED = frozenset({"failed", "upstream_failed", "removed"})
+_TASK_FINISHED = _TASK_FAILED | {"success", "skipped"}
+
 # Values a caller may use to clear a schedule. "null" is listed for callers
 # that reach the tool directly, but an MCP client parses it to a JSON null
 # first, so it cannot be relied on over the wire.
@@ -214,17 +220,26 @@ def _run_report(data) -> str:
         tally: dict = {}
         for i in instances:
             if isinstance(i, dict):
-                tally[i.get("state") or "unknown"] = tally.get(
-                    i.get("state") or "unknown", 0) + 1
+                state = i.get("state") or "pending"
+                tally[state] = tally.get(state, 0) + 1
         summary = ", ".join(f"{n} {state}"
                             for state, n in sorted(tally.items()))
         lines.append(f"Tasks: {len(instances)} ({summary})")
 
+        unfinished = [i for i in instances if isinstance(i, dict)
+                      and (i.get("state") or "") not in _TASK_FINISHED]
+        if unfinished:
+            lines.append(
+                f"Still to finish: {len(unfinished)} task(s) — this run is "
+                "not over, so a task with no state has not started rather "
+                "than failed."
+            )
+
         unhappy = [i for i in instances if isinstance(i, dict)
-                   and (i.get("state") or "") not in ("success", "skipped")]
+                   and (i.get("state") or "") in _TASK_FAILED]
         if unhappy:
             lines.append("")
-            lines.append(f"Tasks that did not succeed ({len(unhappy)}):")
+            lines.append(f"Tasks that failed ({len(unhappy)}):")
             for i in unhappy[:_RUN_TASK_CAP]:
                 bits = [f"  {i.get('task_id', 'N/A')}",
                         f"state={i.get('state', 'N/A')}",
@@ -251,8 +266,10 @@ def _run_report(data) -> str:
         tasks = definition.get("tasks")
         count = len(tasks) if isinstance(tasks, list) else "N/A"
         lines.append("")
+        source = definition.get("source") or "N/A"
+        label = source if source.endswith("snapshot") else f"{source} snapshot"
         lines.append(
-            f"Definition: {definition.get('source', 'N/A')} snapshot taken "
+            f"Definition: {label} taken "
             f"{definition.get('effective_from', 'N/A')}, {count} task(s). "
             "A run keeps the definition as it was when it started, so editing "
             "the pipeline does not change what a past run did. Read the "
@@ -263,11 +280,11 @@ def _run_report(data) -> str:
     lines.append(
         "Per-task detail: list_pipeline_task_instances"
         f"(workspace_id={data.get('workspace_id')}, "
-        f"pipeline_id={data.get('pipeline_id')}, "
-        f"dag_run_id='{data.get('dag_run_id')}'). "
-        "A task's own log: get_pipeline_task_logs. A task that started a job "
-        "run has a second log worth reading, get_job_run_logs on its "
-        "job_run_id."
+        f"pipeline_id={data.get('pipeline_id')}) — the platform takes "
+        "dag_run_id and task_id only together, so narrowing to this one run "
+        "means naming a task too. A task's own log: get_pipeline_task_logs. A "
+        "task that started a job run has a second log worth reading, "
+        "get_job_run_logs on its job_run_id."
     )
     return "\n".join(lines)
 
@@ -1166,7 +1183,9 @@ async def stop_pipeline_run(
         "run — with each task's state, try_number, branch_outcome and the "
         "job_run_id it started, if any. This is the tool that answers 'which "
         "task failed and why did the pipeline take that branch'. "
-        "Filter to one run with dag_run_id or to one task across runs with "
+        "dag_run_id and task_id are a pair: the platform rejects one "
+        "without the other, so pass both to narrow to a single task instance "
+        "or neither to list recent runs. Filter to one run and task with "
         "task_id. map_index is -1 for an ordinary task and 0, 1, 2... for the "
         "iterations of a for-each task. branch_outcome appears only on "
         "condition and switch tasks and is null when the task did not "
@@ -1180,13 +1199,16 @@ async def list_pipeline_task_instances(
     dag_run_id: Optional[str] = Field(
         default=None,
         description=(
-            "Limit to one run, by its dag_run_id string. Omit for recent runs"
+            "Limit to one run, by its dag_run_id string. Must be given "
+            "together with task_id — the platform refuses one alone. Omit "
+            "both for recent runs"
         ),
     ),
     task_id: Optional[str] = Field(
         default=None,
         description=(
-            "Limit to one task, by its task_key as the definition spells it"
+            "Limit to one task, by its task_key as the definition spells "
+            "it. Must be given together with dag_run_id"
         ),
     ),
     run_type: Optional[List[str]] = Field(
@@ -1196,6 +1218,22 @@ async def list_pipeline_task_instances(
         description="Only runs started before this ISO-8601 timestamp"),
 ) -> str:
     """List task instances across a pipeline's runs."""
+    run_filter, task_filter = opt(dag_run_id), opt(task_id)
+    if bool(run_filter) != bool(task_filter):
+        given, missing = (
+            ("dag_run_id", "task_id") if run_filter
+            else ("task_id", "dag_run_id")
+        )
+        return (
+            f"Error: {given} was given without {missing}. HINT: the platform "
+            "takes these two only as a pair and rejects one alone with "
+            "'Provide dag_run_id and task_id together'. Either pass both, to "
+            "read one task of one run, or neither, to list the recent runs "
+            "and pick from them — this tool returns every task of every "
+            "recent run when both are omitted, which is usually what is "
+            "wanted after a failure. To see one run's tasks and nothing else, "
+            "read get_pipeline_run instead."
+        )
     try:
         params: Dict[str, Any] = {
             # `grid` omits the scheduler-internal fields the pipeline pages do

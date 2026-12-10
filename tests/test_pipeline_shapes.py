@@ -15,6 +15,7 @@ from yeedu_mcp_server.tools.pipeline import (
     _bad_condition_ref,
     _check_tasks,
     _still_being_set_up,
+    list_pipeline_task_instances,
     manage_pipeline,
     _pipeline_rows,
     _problems,
@@ -439,3 +440,68 @@ def test_edit_does_not_demand_a_cron_it_cannot_be_given():
 
 def test_a_cron_can_be_cleared_by_any_plausible_sentinel():
     assert "null" in _CLEAR and "none" in _CLEAR and "clear" in _CLEAR
+
+
+# ---------------------------------------------------------------------------
+# A queued run, exactly as a live trigger reported it: the run exists, nothing
+# has started, and every task instance has state None.
+
+def _queued_run():
+    run = _live_run(n_tasks=6, failed=0)
+    run["state"] = "queued"
+    run["start_date"] = None
+    run["end_date"] = None
+    for i in run["task_instances"]:
+        i["state"] = None
+        i["try_number"] = 0
+        i["duration"] = None
+    return run
+
+
+def test_a_task_that_has_not_started_is_pending_not_unknown():
+    out = _run_report(_scrub(_queued_run()))
+    assert "6 pending" in out
+    assert "unknown" not in out
+
+
+def test_a_queued_run_has_no_failures_to_report():
+    """Listing every unstarted task as not having succeeded reads as six
+    broken tasks when in fact the run has not begun."""
+    out = _run_report(_scrub(_queued_run()))
+    assert "Tasks that failed" not in out
+    assert "did not succeed" not in out
+    assert "Still to finish: 6 task(s)" in out
+
+
+def test_a_finished_run_reports_its_failures_and_nothing_pending():
+    out = _run_report(_scrub(_live_run(n_tasks=20, failed=12)))
+    assert "Tasks that failed (12)" in out
+    assert "Still to finish" not in out
+
+
+def test_the_snapshot_label_is_not_doubled():
+    """definition.source is literally "snapshot", so "{source} snapshot"
+    rendered as "snapshot snapshot taken"."""
+    out = _run_report(_scrub(_live_run()))
+    assert "snapshot snapshot" not in out
+    assert "snapshot taken" in out
+
+
+def test_the_run_report_does_not_recommend_a_rejected_call():
+    """The platform takes dag_run_id and task_id only together, so pointing
+    the caller at a dag_run_id-only listing hands them a 400."""
+    out = _run_report(_scrub(_live_run()))
+    assert "list_pipeline_task_instances" in out
+    assert "dag_run_id='manual__" not in out
+
+
+def test_task_instance_filters_must_be_given_as_a_pair():
+    """Live 2.11: Provide dag_run_id and task_id together. (HTTP 400)"""
+    only_run = asyncio.run(list_pipeline_task_instances(
+        workspace_id=1, pipeline_id=1, dag_run_id="manual__2026-12-10T10:18:34+00:00"))
+    only_task = asyncio.run(list_pipeline_task_instances(
+        workspace_id=1, pipeline_id=1, task_id="extract"))
+    assert "dag_run_id was given without task_id" in only_run
+    assert "task_id was given without dag_run_id" in only_task
+    for out in (only_run, only_task):
+        assert "get_pipeline_run" in out
