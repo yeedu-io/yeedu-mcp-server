@@ -27,6 +27,23 @@ There are three distinct identifier types that are NEVER interchangeable:
 
 Always use the correct ID type for each tool call. Never substitute one for another.
 
+Pipelines add four more, and two of them are NOT numbers:
+- pipeline_id: The pipeline DEFINITION (an integer). Not a job_id.
+- dag_run_id: ONE PIPELINE RUN, a STRING such as
+  "manual__2026-02-27T14:33:52.124746+00:00" or
+  "scheduled__2026-02-20T02:00:00+00:00". The pipeline run tools take this
+  string. Passing a numeric job run_id returns not-found, which reads as a
+  missing pipeline rather than as the wrong kind of id.
+- task_id: A task's key WITHIN a pipeline, a STRING like "step1_notebook".
+- dag_id: The scheduler's own name for a pipeline, the composite string
+  "<workspace_id>_<pipeline_id>". It appears in responses; no tool takes it.
+
+A pipeline task that runs a notebook or Spark job starts an ordinary job run,
+and the task instance reports that run as job_run_id. That one IS a numeric
+run_id and is read with the job run tools. So one pipeline failure has two
+logs worth reading: the task's own (get_pipeline_task_logs) and the job run's
+(get_job_run_logs). Say which you are quoting.
+
 ## Error Self-Correction
 When a tool returns a response beginning with "Error:", read the "Hint:" that follows.
 Execute the hint instruction before retrying. Do NOT retry with the same parameters

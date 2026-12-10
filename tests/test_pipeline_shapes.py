@@ -1,0 +1,203 @@
+"""Shape and guard tests for the pipeline tools.
+
+Pipelines are backed by Airflow behind the platform's own API, which means two
+classes of defect that offline testing can otherwise miss entirely: a response
+that carries the scheduler's infrastructure detail straight through, and an
+error response whose `error_message` describes only the first of several
+problems. Both are pinned here.
+"""
+from yeedu_mcp_server.tools.pipeline import (
+    _check_tasks,
+    _pipeline_rows,
+    _problems,
+    _scrub,
+)
+
+
+# ---------------------------------------------------------------------------
+# Scheduler internals must not reach the caller
+# ---------------------------------------------------------------------------
+def test_scrub_removes_worker_identity_at_any_depth():
+    """A task instance is the scheduler's own object. SYSTEM_PROMPT forbids
+    returning host names, pids and infrastructure detail, and `view=grid` is
+    asked for precisely to omit them -- but the parameter has a `full` mode, so
+    the stripping cannot rely on the request alone."""
+    payload = {
+        "data": [{
+            "dag_run_id": "scheduled__2026-02-20T02:00:00+00:00",
+            "task_instances": [{
+                "task_id": "step1_notebook",
+                "state": "failed",
+                "hostname": "yeedu-worker-3.internal",
+                "unixname": "airflow",
+                "pid": 24181,
+                "pool": "default_pool",
+                "queue": "default",
+                "job_run_id": 1015671,
+            }],
+        }],
+    }
+    out = _scrub(payload)
+    instance = out["data"][0]["task_instances"][0]
+    assert instance == {
+        "task_id": "step1_notebook",
+        "state": "failed",
+        "job_run_id": 1015671,
+    }
+
+
+# ---------------------------------------------------------------------------
+# validation_errors: every problem, not just the first
+# ---------------------------------------------------------------------------
+_REJECTION = {
+    "error_code": "RFA-000212",
+    "error_message": "Task 'load': retries cannot exceed 5 (got 7).",
+    "validation_errors": {
+        "task": [
+            {"task_key": "load", "message": "Task 'load': retries cannot exceed 5 (got 7)."},
+            {"task_key": "export", "message": "Task 'export': unknown task_key in depends_on: 'stage'."},
+        ],
+        "cluster": [
+            {"message": "Cluster 6 is DESTROYED and cannot run task 'load'."},
+        ],
+    },
+}
+
+
+def test_every_validation_problem_is_reported():
+    """error_message describes only the first problem. Reporting it alone has
+    the caller fix one thing per round trip, never learning the rest exist."""
+    out = _problems(_REJECTION)
+    assert "retries cannot exceed 5" in out
+    assert "unknown task_key in depends_on" in out
+    assert "Cluster 6 is DESTROYED" in out
+    assert "[load]" in out and "[export]" in out
+    assert "all 3 problem(s)" in out
+
+
+def test_validation_problems_keep_the_api_s_ordering():
+    """The API documents the grouping order as pipeline, task, job, cluster --
+    outermost cause first, which is the order worth fixing them in."""
+    out = _problems({
+        "error_message": "x",
+        "validation_errors": {
+            "cluster": [{"message": "c"}],
+            "task": [{"message": "t"}],
+            "pipeline": [{"message": "p"}],
+        },
+    })
+    assert out.index("pipeline:") < out.index("task:") < out.index("cluster:")
+
+
+def test_an_unknown_category_is_still_reported():
+    """A category this code has not seen must not be silently dropped."""
+    out = _problems({
+        "error_message": "x",
+        "validation_errors": {"notification": [{"message": "bad address"}]},
+    })
+    assert "notification:" in out
+    assert "bad address" in out
+
+
+def test_a_plain_error_still_reads_as_one():
+    assert _problems({"error_message": "nope"}) == "Error: nope"
+
+
+def test_a_success_is_not_mistaken_for_an_error():
+    assert _problems({"pipeline_id": 61, "name": "demo"}) is None
+    assert _problems(None) is None
+
+
+# ---------------------------------------------------------------------------
+# Task guards
+# ---------------------------------------------------------------------------
+def test_a_task_needs_exactly_one_type():
+    none = _check_tasks([{"task_key": "a"}])
+    assert "no task type" in none
+    both = _check_tasks([{
+        "task_key": "a",
+        "notebook_task": {"job_id": 1},
+        "sql_task": {"job_id": 2},
+    }])
+    assert "2 task types" in both
+
+
+def test_duplicate_task_keys_are_refused():
+    out = _check_tasks([
+        {"task_key": "load", "sql_task": {"job_id": 1}},
+        {"task_key": "load", "sql_task": {"job_id": 2}},
+    ])
+    assert "more than once" in out
+
+
+def test_fallback_clusters_are_refused_on_control_flow_tasks():
+    """cluster_ids retries a Spark submission elsewhere; a control-flow task
+    makes no submission, and the API rejects the combination."""
+    out = _check_tasks([{
+        "task_key": "branch",
+        "condition_task": {"op": "EQUAL_TO", "left": "a", "right": "b"},
+        "cluster_ids": [4],
+    }])
+    assert "cannot take cluster_ids" in out
+
+
+def test_at_most_three_fallback_clusters():
+    out = _check_tasks([{
+        "task_key": "load",
+        "sql_task": {"job_id": 1},
+        "cluster_ids": [1, 2, 3, 4],
+    }])
+    assert "at most 3" in out
+
+
+def test_a_bad_run_if_names_the_accepted_values():
+    out = _check_tasks([{
+        "task_key": "load", "sql_task": {"job_id": 1}, "run_if": "ALL_SUCCESS",
+    }])
+    assert "All Succeeded" in out
+
+
+def test_a_valid_task_list_passes():
+    assert _check_tasks([
+        {"task_key": "prep", "notebook_task": {"job_id": 1001}},
+        {
+            "task_key": "load",
+            "sql_task": {"job_id": 20},
+            "run_if": "All Succeeded",
+            "depends_on": [{"task_key": "prep"}],
+            "cluster_ids": [7, 8],
+        },
+    ]) is None
+
+
+# ---------------------------------------------------------------------------
+# Listing
+# ---------------------------------------------------------------------------
+def test_a_pipeline_with_no_schedule_reads_as_on_demand():
+    """A null schedule_cron means the pipeline only runs when triggered, which
+    is a fact about it -- not missing data."""
+    out = _pipeline_rows([{
+        "pipeline_id": 1, "name": "demo", "is_paused": False,
+        "schedule_cron": None, "created_by": {"username": "ysu@yeedu.com"},
+    }])
+    assert "on demand" in out
+    assert "N/A" not in out
+
+
+def test_an_interval_schedule_is_described_not_blank():
+    """schedule_interval is the other way to schedule, and a pipeline using it
+    has no schedule_cron at all."""
+    out = _pipeline_rows([{
+        "pipeline_id": 2, "name": "every15", "is_paused": False,
+        "schedule_cron": None,
+        "schedule_interval": {"interval": 15, "unit": "MINUTES"},
+    }])
+    assert "every 15 MINUTES" in out
+
+
+def test_a_paused_pipeline_says_so():
+    out = _pipeline_rows([{
+        "pipeline_id": 3, "name": "held", "is_paused": True,
+        "schedule_cron": "15 6 * * *",
+    }])
+    assert "paused" in out
