@@ -9,6 +9,7 @@ from yeedu_mcp_server.utils.formatting import serialize_table
 from yeedu_mcp_server.mcp_server import mcp
 from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
 from yeedu_mcp_server.utils.params import opt
+from yeedu_mcp_server.utils.hints import hint_for
 from yeedu_mcp_server.utils.redact import scrub_log_secrets
 from yeedu_mcp_server.utils.export import deliver, fetch_export, id_param
 from yeedu_mcp_server.utils.blast_radius import (
@@ -639,7 +640,8 @@ async def run_job(
             return f"Spark job started successfully: {data}"
 
     except Exception as e:
-        return f"Error running job: {str(e)}. HINT: Check if the attached cluster is active and running."
+        return f"Error running job: {str(e)}. HINT: " + hint_for(
+            e, "Check if the attached cluster is active and running.")
 
 
 @mcp.tool(
@@ -1232,7 +1234,8 @@ async def edit_job(
             return f"Spark job updated successfully: {data}"
 
     except Exception as e:
-        return f"Error updating Spark job: {str(e)}. HINT: Double-check the workspace_id and job_id values."
+        return f"Error updating Spark job: {str(e)}. HINT: " + hint_for(
+            e, "Double-check the workspace_id and job_id values.")
 
 """Job run control tools — get run details/status, stop a running job."""
 
@@ -1296,8 +1299,13 @@ async def get_job_run_details(
                 f"runtime_arguments,{runtime_args.get('arguments', 'N/A')}")
             lines.append(f"runtime_conf,{runtime_args.get('conf', 'N/A')}")
 
+            # A Thrift SQL or Functions run answers with the address it serves
+            # on, host and port and all. SYSTEM_PROMPT forbids revealing those,
+            # so report that an endpoint is up -- which is the part a caller
+            # acts on -- and send the user to the UI for the address itself.
             if data.get("url"):
-                lines.append(f"url,{data['url']}")
+                lines.append("endpoint,serving (address is on the run's page "
+                             "in the Yeedu UI; this server does not publish it)")
 
             # Optionally get status history
             if include_status_history:

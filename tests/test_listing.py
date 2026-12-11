@@ -39,6 +39,11 @@ EMPTY_MESSAGES = [
     # list as a hard error.
     "Notebook 1801743 has no widgets.",
     "This notebook has no widgets.",
+    # browse_catalog on a schema that exists but is still empty -- the normal
+    # state of a pipeline's target schema before its first run. Surfaced as an
+    # error, it had the caller re-checking a metastore_catalog_id that was
+    # right while the real answer was "the job that fills it has not run".
+    "No tables found in the schema sc2302_etl_demo.",
 ]
 
 REAL_ERRORS = [

@@ -5,6 +5,8 @@ from typing import Any, Optional
 from pydantic import Field
 from yeedu_mcp_server.client import YeeduClient
 from yeedu_mcp_server.mcp_server import mcp
+from yeedu_mcp_server.utils.listing import is_empty_listing, no_rows
+from yeedu_mcp_server.utils.hints import hint_for
 from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
 from yeedu_mcp_server.utils.params import opt
 
@@ -215,7 +217,28 @@ async def browse_catalog(
             return str(data)
 
     except Exception as e:
-        return f"Error browsing catalog: {str(e)}. HINT: Double-check workspace_id and metastore_catalog_id. If using Unity Catalog, set object_type='catalogs' to fetch catalog names first."
+        # An empty collection is HTTP 404 here as everywhere else on this
+        # platform. A schema that exists but holds no tables yet is the normal
+        # state of a pipeline's target before its first run, and reporting it
+        # as an error had the caller re-checking a catalog id that was right.
+        if is_empty_listing(e):
+            return no_rows(
+                f"{object_type} in {schema_name or catalog_name or 'the catalog'}",
+                {"metastore_catalog_id": metastore_catalog_id,
+                 "object_type": object_type,
+                 "catalog_name": catalog_name,
+                 "schema_name": schema_name,
+                 "search_name": search_name},
+                hint="The catalog and schema resolved; they just hold no "
+                     f"{object_type} yet. If something was expected here, look "
+                     "at whatever writes it rather than at these ids.",
+            )
+        return f"Error browsing catalog: {str(e)}. HINT: " + hint_for(
+            e,
+            "Double-check workspace_id and metastore_catalog_id. If using "
+            "Unity Catalog, set object_type='catalogs' to fetch catalog names "
+            "first.",
+        )
 
 
 @mcp.tool(

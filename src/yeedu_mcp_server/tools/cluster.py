@@ -13,6 +13,7 @@ from yeedu_mcp_server.utils.blast_radius import (
 )
 from yeedu_mcp_server.utils.confirm import confirmation_required, confirmed
 from yeedu_mcp_server.utils.params import opt
+from yeedu_mcp_server.utils.hints import hint_for
 from yeedu_mcp_server.utils.listing import (
     is_empty_listing,
     no_rows,
@@ -1308,7 +1309,11 @@ async def cluster_action(
             return f"Cluster {action} executed successfully: {data}"
 
     except Exception as e:
-        return f"Error performing cluster {action}: {str(e)}. HINT: Ensure action is one of: start, stop, destroy, disable, enable, stop_all_jobs, and cluster_id/cluster_name is valid."
+        return f"Error performing cluster {action}: {str(e)}. HINT: " + hint_for(
+            e,
+            "Ensure action is one of: start, stop, destroy, disable, enable, "
+            "stop_all_jobs, and cluster_id/cluster_name is valid.",
+        )
 
 
 #: 2.11.0 accepts operator-supplied public keys on a cluster, but the schema's
@@ -1676,7 +1681,21 @@ async def update_cluster(
             return "\n".join(lines)
 
     except Exception as e:
-        return f"Error updating cluster: {str(e)}. HINT: Check if the cluster is in the correct state (DESTROYED/ERROR) to update configuration fields like labels, cloud config, spark version, storage, mounts. Fields like name, description, idle_timeout_ms can be updated in any state."
+        return f"Error updating cluster: {str(e)}. HINT: " + hint_for(
+            e,
+            "Check if the cluster is in the correct state (DESTROYED/ERROR) to "
+            "update configuration fields like labels, cloud config, spark "
+            "version, storage, mounts. Fields like name, description, "
+            "idle_timeout_ms can be updated in any state.",
+        ) + (
+            " Note that cluster-level spark_config.conf entries are validated "
+            "by splitting on a SPACE, not '=': send "
+            "'spark.driver.extraClassPath /path', not "
+            "'spark.driver.extraClassPath=/path'. Job and notebook conf use "
+            "'='."
+            if "conf" in str(e).lower() and "invalid" in str(e).lower()
+            else ""
+        )
 
 
 

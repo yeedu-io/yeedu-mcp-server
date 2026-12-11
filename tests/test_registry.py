@@ -159,3 +159,40 @@ def test_system_prompt_keeps_the_original_guardrails():
     for clause in ("## ID Discipline", "YCU", "## Security Guardrails",
                    "Never expose host names"):
         assert clause in SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure detail must not reach the client.
+#
+# SYSTEM_PROMPT tells the client never to reveal host names, port numbers or
+# internal URLs, so a tool that interpolates one is contradicting the contract
+# it ships with. 182cc9e fixed three such sites in the cluster report; a live
+# read of get_job_run_details afterwards showed a Thrift run's serving address
+# still going out in a `url` field, host and port and all.
+#
+# Asserted against the source because the leak is in a format string, not in a
+# helper that could be called directly.
+# ---------------------------------------------------------------------------
+
+def test_no_tool_interpolates_a_raw_url_field():
+    import pathlib
+    import re
+
+    tools_dir = (pathlib.Path(__file__).parent.parent
+                 / "src" / "yeedu_mcp_server" / "tools")
+    # An f-string or concatenation that drops a response's own `url` straight
+    # into rendered output. Presence markers ('serving', 'configured') are the
+    # established way to keep the diagnostic value without the address.
+    raw_url = re.compile(r"""\{\s*(?:data|item|run|n|d)\s*(?:\.get\(\s*["']url["']\s*\)|\[\s*["']url["']\s*\])""")
+
+    offenders = []
+    for path in sorted(tools_dir.glob("*.py")):
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            if raw_url.search(line):
+                offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+
+    assert not offenders, (
+        "a tool renders a response's raw url (host and port) into its output, "
+        "which SYSTEM_PROMPT forbids; report that an endpoint is serving "
+        "instead:\n" + "\n".join(offenders)
+    )
